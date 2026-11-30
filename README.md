@@ -10,6 +10,7 @@ A small, free Windows tool that shows what is slowing your computer down and let
 - **BIOS** – BIOS version, date and age, embedded controller, UEFI mode, Secure Boot and TPM; flags failed Secure Boot firmware updates; safe BIOS-update guidance, System Information, Device security and how to open BIOS settings
 - **Audio** – sound hardware, speakers, microphone, audio service and microphone permission; test sound, sound and microphone settings, Fix sound (restarts the audio service), troubleshooters
 - **Battery** – charge, time left, health (now vs new capacity), charge cycles; battery report, power settings and care tips
+- **Security & AI safety** – antivirus and firewall status, disk encryption, Memory integrity, Smart App Control, UAC, Remote Desktop, remote-control apps scammers use, which apps used the camera and microphone, unusual start-up items; advice on AI voice/video scams, fake tech support, AI-written phishing and safe use of AI chat; links to Windows Security, a website safety check and a data-breach check
 - **System** – Windows version, uptime, last update, pending restart, antivirus, disk health and space, program crashes and freezes, blue screens and forced shut-downs; Repair Windows files (SFC + DISM), Check disk, Reliability history
 - **Uninstall** â€“ list installed programs and Store apps and open their own uninstaller, with a note on what to keep
 - **Network** â€“ internet speed test (only when you press the button)

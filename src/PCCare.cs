@@ -1192,6 +1192,91 @@ namespace PCCare
             return r;
         }
 
+        // Security & AI safety: protection that is switched on, remote-control apps scammers use,
+        // who used the camera/microphone, suspicious start-up items, and how to spot AI-powered scams.
+        static readonly string[] RemoteTools = { "AnyDesk", "TeamViewer", "UltraViewer", "RustDesk", "Supremo", "ScreenConnect", "ConnectWise Control", "LogMeIn", "GoTo Resolve", "GoToAssist", "Splashtop", "RemotePC", "Zoho Assist", "AeroAdmin", "Ammyy", "DWAgent", "Remote Utilities", "SimpleHelp", "HopToDesk", "Iperius Remote" };
+        public static GfxReport Security()
+        {
+            GfxReport r = new GfxReport();
+            var av = Wmi("SELECT displayName, productState FROM AntiVirusProduct", @"root\SecurityCenter2");
+            Func<System.Management.ManagementBaseObject, int> state = o => { int s; return int.TryParse(S(o, "productState"), out s) ? s : 0; };
+            var avOn = av.Where(a => (state(a) & 0x1000) != 0).ToList();
+            var avOld = avOn.Where(a => (state(a) & 0x10) != 0).ToList();
+            Row(r, "Antivirus", avOn.Count > 0 ? string.Join(", ", avOn.Select(a => S(a, "displayName"))) + (avOld.Count > 0 ? " - NOT up to date" : " - on and up to date") : "None active");
+            var fw3 = Wmi("SELECT displayName, productState FROM FirewallProduct", @"root\SecurityCenter2").Where(a => (state(a) & 0x1000) != 0).ToList();
+            bool fwWin = false;
+            foreach (string p in new[] { "DomainProfile", "StandardProfile", "PublicProfile" })
+                if (RegValue(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\" + p, "EnableFirewall") == "1") fwWin = true;
+            Row(r, "Firewall", fw3.Count > 0 ? string.Join(", ", fw3.Select(a => S(a, "displayName"))) + " - on" : fwWin ? "Windows Firewall - on" : "OFF");
+            int enc = -1;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("Shell.Application"); dynamic sh = Activator.CreateInstance(t);
+                object v = sh.NameSpace(Path.GetPathRoot(Environment.SystemDirectory)).Self.ExtendedProperty("System.Volume.BitLockerProtection");
+                if (v != null) enc = Convert.ToInt32(v);
+                Marshal.FinalReleaseComObject(sh);
+            }
+            catch { }
+            Row(r, "Disk encryption", enc == 1 || enc == 6 ? "On - your files are safe if the laptop is lost or stolen" : enc == 2 ? "Off" : enc == 3 ? "Turning on..." : "Not available on this computer");
+            string hvci = RegValue(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled");
+            Row(r, "Memory integrity", hvci == "1" ? "On - blocks attacks on Windows itself" : "Off");
+            string sac = RegValue(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control\CI\Policy", "VerifiedAndReputablePolicyState");
+            Row(r, "Smart App Control", sac == "1" ? "On - blocks untrusted programs" : sac == "2" ? "Learning (evaluation mode)" : sac == "0" ? "Off" : "Not available");
+            string uac = RegValue(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA");
+            Row(r, "Permission prompts (UAC)", uac == "0" ? "OFF" : "On - Windows asks before changes");
+            string rdp = RegValue(Registry.LocalMachine, @"SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections");
+            Row(r, "Remote Desktop", rdp == "0" ? "ON - others can connect to this PC" : "Off");
+            HashSet<string> found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var hive in new[] { new { H = RegistryHive.LocalMachine, K = @"Software\Microsoft\Windows\CurrentVersion\Uninstall" }, new { H = RegistryHive.LocalMachine, K = @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" }, new { H = RegistryHive.CurrentUser, K = @"Software\Microsoft\Windows\CurrentVersion\Uninstall" } })
+            {
+                try
+                {
+                    using (RegistryKey root = RegistryKey.OpenBaseKey(hive.H, RegistryView.Registry64).OpenSubKey(hive.K))
+                        if (root != null) foreach (string id in root.GetSubKeyNames()) using (RegistryKey k = root.OpenSubKey(id)) { string n = k == null ? null : k.GetValue("DisplayName") as string; if (n != null && RemoteTools.Any(t => n.IndexOf(t, StringComparison.OrdinalIgnoreCase) >= 0)) found.Add(n); }
+                }
+                catch { }
+            }
+            foreach (Process p in Process.GetProcesses()) { try { string n = p.ProcessName; if (RemoteTools.Any(t => n.IndexOf(t.Replace(" ", ""), StringComparison.OrdinalIgnoreCase) >= 0)) found.Add(n + " (running now)"); } catch { } }
+            Row(r, "Remote-control apps", found.Count > 0 ? string.Join(", ", found) : "None found");
+            foreach (string[] cap in new[] { new[] { "microphone", "Microphone used by" }, new[] { "webcam", "Camera used by" } })
+            {
+                List<Tuple<string, DateTime>> uses = new List<Tuple<string, DateTime>>();
+                Action<RegistryKey> walk = null;
+                walk = k =>
+                {
+                    foreach (string sub in k.GetSubKeyNames())
+                        using (RegistryKey s = k.OpenSubKey(sub))
+                        {
+                            if (s == null) continue;
+                            object v = s.GetValue("LastUsedTimeStart");
+                            if (v != null && Convert.ToInt64(v) > 0) { string app = Regex.Replace(Regex.Replace(sub.Replace('#', '\\').Split('\\').Last(), "_[a-z0-9]{13}$", ""), @"\.exe$", "", RegexOptions.IgnoreCase); uses.Add(Tuple.Create(app, DateTime.FromFileTime(Convert.ToInt64(v)))); }
+                            walk(s);
+                        }
+                };
+                try { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\" + cap[0])) if (k != null) walk(k); } catch { }
+                Row(r, cap[1], uses.Count > 0 ? string.Join(", ", uses.OrderByDescending(u => u.Item2).Take(4).Select(u => u.Item1 + " (" + u.Item2.ToString("d MMM", App.Inv) + ")")) : "No apps recorded");
+            }
+            var sus = Wmi("SELECT Name, Command FROM Win32_StartupCommand").Where(s => Regex.IsMatch(S(s, "Command"), @"\\Temp\\|\\Users\\Public\\", RegexOptions.IgnoreCase)).Select(s => S(s, "Name")).ToList();
+            Row(r, "Unusual start-up items", sus.Count > 0 ? string.Join(", ", sus) : "None found");
+
+            if (avOn.Count == 0) Find(r, "Problem", "No antivirus is protecting this computer", "Open \"Windows Security\" and switch on Virus & threat protection right away.");
+            else if (avOld.Count > 0) Find(r, "Attention", "The antivirus is not up to date", "Open " + S(avOld[0], "displayName") + " and run its update, so it knows the newest threats.");
+            if (fw3.Count == 0 && !fwWin) Find(r, "Problem", "The firewall is off", "Press \"Firewall\" and switch it on for all networks.");
+            if (enc == 2) Find(r, "Attention", "Disk encryption is off", "If the laptop is lost or stolen, someone could read your files. Turn on Settings > Privacy & security > Device encryption (sign in with a Microsoft account first).");
+            if (hvci != "1") Find(r, "Attention", "Memory integrity is off", "It blocks attacks that try to take over Windows. Press \"Windows Security\" > Device security > Core isolation and switch Memory integrity on.");
+            if (uac == "0") Find(r, "Problem", "Windows permission prompts (UAC) are switched off", "Programs can change your computer without asking. Search Start for \"Change User Account Control settings\" and move the slider back to the default.");
+            if (rdp == "0") Find(r, "Attention", "Remote Desktop is on", "Unless you use it on purpose, switch it off: Settings > System > Remote Desktop.");
+            if (found.Count > 0) Find(r, "Attention", "Remote-control app found: " + string.Join(", ", found.Take(3)), "Scammers - often posing as Microsoft, your bank or a \"refund\" desk, now with AI-cloned voices - ask people to install these so they can take over the computer. If you did not install it on purpose for someone you trust, uninstall it (Uninstall tab) and call your bank on the number on your card.");
+            if (sus.Count > 0) Find(r, "Attention", "Programs start from unusual folders: " + string.Join(", ", sus), "Real software rarely starts from Temp or Public folders. Check them on the Startup apps tab; if you do not recognise them, switch them off and run a full antivirus scan.");
+            Complete(r, "Your protection is switched on", "Antivirus, firewall and Windows security features are working.");
+            Find(r, "Tip", "AI voice and video scams", "Criminals can copy a family member's voice or face from a few seconds of video. If a call asks for money urgently, hang up and call the person back on the number you already have. Agree a family \"code word\" for emergencies.");
+            Find(r, "Tip", "Fake tech support", "Microsoft, HP and antivirus companies never call you or show pop-ups with a phone number. Never let a caller install AnyDesk, TeamViewer or similar, and never give them a code from your phone. Close the browser (Ctrl+Shift+Esc > End task) if a scary pop-up will not go away.");
+            Find(r, "Tip", "AI-written phishing", "Scam emails and texts are now well written and personal. Be wary of urgency, payment or password requests, and of links. Hover over a link to see the real address, or press \"Check a website\".");
+            Find(r, "Tip", "Using AI chat safely", "Do not paste passwords, bank details or private client or counselling information into AI chatbots. Check important AI answers with a trusted source.");
+            Find(r, "Tip", "Protect your accounts", "Turn on 2-step verification (or passkeys) for email, bank and social media, use a password manager, and press \"Was my email leaked?\" now and then.");
+            return r;
+        }
+
         public static GfxReport SystemCheck(Live live)
         {
             GfxReport r = new GfxReport();
@@ -2074,6 +2159,13 @@ namespace PCCare
                 }),
                 Btn("Power & battery settings", delegate { Open("ms-settings:batterysaver"); }),
                 Btn("Power button settings", delegate { Open("control.exe", "/name Microsoft.PowerOptions /page pageGlobalSettings"); }));
+            BuildCheckTab("Security & AI safety", "Security", Checks.Security,
+                Btn("Windows Security", delegate { Open("windowsdefender:"); }),
+                Btn("Firewall", delegate { Open("windowsdefender://network"); }),
+                Btn("App & browser protection", delegate { Open("windowsdefender://appbrowser"); }),
+                Btn("Camera & mic privacy", delegate { Open("ms-settings:privacy-webcam"); }),
+                Btn("Check a website", delegate { MessageBox.Show("Google's Safe Browsing check opens in your browser. Paste the web address you are unsure about to see if it is known to be dangerous.", "PC Care"); Open("https://transparencyreport.google.com/safe-browsing/search"); }),
+                Btn("Was my email leaked?", delegate { MessageBox.Show("'Have I Been Pwned' opens in your browser. Type your email address to see if it appeared in a known data breach. If it did, change that password and turn on 2-step verification.", "PC Care"); Open("https://haveibeenpwned.com/"); }));
             BuildCheckTab("System", "Windows", delegate { return Checks.SystemCheck(live); },
                 Btn("Repair Windows files", delegate { RunAdmin("This checks Windows' own files and repairs damaged ones (SFC, then DISM). It takes 15-30 minutes; you can keep working.", "sfc /scannow; DISM /Online /Cleanup-Image /RestoreHealth; 'Finished. Restart the computer if anything was repaired. You can close this window.'"); }),
                 Btn("Check disk", delegate { RunAdmin("This checks the C: drive for file-system errors while Windows runs (read-only scan, a few minutes).", "chkdsk C: /scan; 'Finished. You can close this window.'"); }),
