@@ -2157,13 +2157,13 @@ namespace PCCare
                         if (File.Exists(outFile)) Process.Start(outFile);
                     });
                 }),
-                Btn("Power & battery settings", delegate { Open("ms-settings:batterysaver"); }),
+                Btn("Power && battery settings", delegate { Open("ms-settings:batterysaver"); }),
                 Btn("Power button settings", delegate { Open("control.exe", "/name Microsoft.PowerOptions /page pageGlobalSettings"); }));
             BuildCheckTab("Security & AI safety", "Security", Checks.Security,
                 Btn("Windows Security", delegate { Open("windowsdefender:"); }),
                 Btn("Firewall", delegate { Open("windowsdefender://network"); }),
-                Btn("App & browser protection", delegate { Open("windowsdefender://appbrowser"); }),
-                Btn("Camera & mic privacy", delegate { Open("ms-settings:privacy-webcam"); }),
+                Btn("App && browser protection", delegate { Open("windowsdefender://appbrowser"); }),
+                Btn("Camera && mic privacy", delegate { Open("ms-settings:privacy-webcam"); }),
                 Btn("Check a website", delegate { MessageBox.Show("Google's Safe Browsing check opens in your browser. Paste the web address you are unsure about to see if it is known to be dangerous.", "PC Care"); Open("https://transparencyreport.google.com/safe-browsing/search"); }),
                 Btn("Was my email leaked?", delegate { MessageBox.Show("'Have I Been Pwned' opens in your browser. Type your email address to see if it appeared in a known data breach. If it did, change that password and turn on 2-step verification.", "PC Care"); Open("https://haveibeenpwned.com/"); }));
             BuildCheckTab("System", "Windows", delegate { return Checks.SystemCheck(live); },
