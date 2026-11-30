@@ -1617,15 +1617,21 @@ namespace PCCare
                 Tuple.Create("Safety", new[] { Tuple.Create(Check("Security & AI safety"), "Security & AI safety") }),
                 Tuple.Create("Reports", new[] { Tuple.Create(tRep, "Report & tips"), Tuple.Create(tSet, "Settings") }) };
             FlowLayoutPanel nav = new FlowLayoutPanel { Dock = DockStyle.Left, Width = (int)(210 * S), FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, BackColor = NavBack, Padding = new Padding((int)(8 * S), (int)(10 * S), (int)(8 * S), (int)(10 * S)) };
-            Font groupFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+            Font groupFont = new Font("Segoe UI", 8.5f, FontStyle.Bold), headFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            navPanel = nav;
+            // accordion: each group heading opens its pages (and closes the others); all closed at start
             foreach (var g in groups)
             {
-                nav.Controls.Add(new Label { Text = g.Item1.ToUpperInvariant(), AutoSize = true, ForeColor = Grey, Font = groupFont, Margin = new Padding((int)(6 * S), (int)(10 * S), 0, (int)(3 * S)) });
+                string gname = g.Item1;
+                Button h = new Button { Text = "▸  " + gname, FlatStyle = FlatStyle.Flat, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false, Font = headFont, Width = (int)(186 * S), Height = (int)(36 * S), Margin = new Padding(0, (int)(3 * S), 0, 1), BackColor = NavBack, ForeColor = NavText, Cursor = Cursors.Hand };
+                h.FlatAppearance.BorderSize = 0; h.FlatAppearance.MouseOverBackColor = Color.FromArgb(230, 235, 241);
+                h.Click += delegate { openGroup = openGroup == gname ? null : gname; ApplyAccordion(); };
+                nav.Controls.Add(h); groupHeads[gname] = h;
                 foreach (var it in g.Item2)
                 {
                     if (it.Item1 == null) continue;
-                    MenuItem2 m = new MenuItem2 { Page = it.Item1, Name = it.Item2, Group = g.Item1 };
-                    Button b = new Button { Text = "   " + it.Item2, FlatStyle = FlatStyle.Flat, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false, Width = (int)(186 * S), Height = (int)(31 * S), Margin = new Padding(0, 1, 0, 1), BackColor = NavBack, Cursor = Cursors.Hand };
+                    MenuItem2 m = new MenuItem2 { Page = it.Item1, Name = it.Item2, Group = gname };
+                    Button b = new Button { Text = "      " + it.Item2, FlatStyle = FlatStyle.Flat, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false, Width = (int)(186 * S), Height = (int)(31 * S), Margin = new Padding(0, 1, 0, 1), BackColor = NavBack, Cursor = Cursors.Hand, Visible = false };
                     b.FlatAppearance.BorderSize = 0; b.FlatAppearance.MouseOverBackColor = Color.FromArgb(230, 235, 241);
                     b.Click += delegate { tabs.SelectedTab = m.Page; };
                     m.Button = b; menu.Add(m); nav.Controls.Add(b);
@@ -1645,14 +1651,33 @@ namespace PCCare
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer { Interval = 1500 }; t.Tick += delegate { UpdateMenu(); }; t.Start();
         }
         TabPage Check(string title) { CheckTab c = checkTabs.FirstOrDefault(x => x.Title == title); return c == null ? null : c.Tab; }
+        FlowLayoutPanel navPanel;
+        string openGroup;
+        readonly Dictionary<string, Button> groupHeads = new Dictionary<string, Button>();
+        void ApplyAccordion()
+        {
+            navPanel.SuspendLayout();
+            foreach (MenuItem2 m in menu) m.Button.Visible = m.Group == openGroup;
+            navPanel.ResumeLayout();
+            UpdateMenu();
+        }
         void UpdateMenu()
         {
+            HashSet<string> groupWarn = new HashSet<string>(); string selGroup = null;
             foreach (MenuItem2 m in menu)
             {
                 bool warn = m.Page.Text.EndsWith("(!)");
-                m.Button.Text = "   " + m.Name + (warn ? "  (!)" : "");
-                if (m.Page == tabs.SelectedTab) { m.Button.BackColor = NavSel; m.Button.ForeColor = Teal; m.Button.Font = bold; lblGroup.Text = m.Group.ToUpperInvariant(); lblPage.Text = m.Name; }
+                if (warn) groupWarn.Add(m.Group);
+                m.Button.Text = "      " + m.Name + (warn ? "  (!)" : "");
+                if (m.Page == tabs.SelectedTab) { selGroup = m.Group; m.Button.BackColor = NavSel; m.Button.ForeColor = Teal; m.Button.Font = bold; lblGroup.Text = m.Group.ToUpperInvariant(); lblPage.Text = m.Name; }
                 else { m.Button.BackColor = NavBack; m.Button.ForeColor = warn ? Amber : NavText; m.Button.Font = Font; }
+            }
+            // headings: green for the group you are in, amber (!) when a closed group has a page needing attention
+            foreach (var kv in groupHeads)
+            {
+                bool open = kv.Key == openGroup, warn = groupWarn.Contains(kv.Key) && !open;
+                kv.Value.Text = (open ? "▾  " : "▸  ") + kv.Key + (warn ? "  (!)" : "");
+                kv.Value.ForeColor = kv.Key == selGroup ? Teal : warn ? Amber : NavText;
             }
         }
 
