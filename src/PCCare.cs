@@ -81,6 +81,15 @@ namespace PCCare
         [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int SHLoadIndirectString(string src, StringBuilder outBuf, int cch, IntPtr reserved);
         [DllImport("psapi.dll")] public static extern bool EmptyWorkingSet(IntPtr h);
         [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+        // Windows + Ctrl + Shift + B: Windows restarts the graphics driver (screen flashes, nothing is lost)
+        public static void ResetDisplay()
+        {
+            byte[] keys = { 0x5B, 0x11, 0x10, 0x42 };
+            foreach (byte k in keys) keybd_event(k, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(80);
+            for (int i = keys.Length - 1; i >= 0; i--) keybd_event(keys[i], 0, 2, UIntPtr.Zero);
+        }
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
@@ -918,6 +927,117 @@ namespace PCCare
         }
     }
 
+    // ================================================================ graphics
+    // Details of the graphics card and its memory, health checks (driver age, display driver resets,
+    // graphics error snapshots, black screens after starting) and care tips.
+    class GfxReport { public string Status = "Good"; public List<string[]> Rows = new List<string[]>(); public List<MemFinding> Findings = new List<MemFinding>(); }
+
+    static class Graphics2
+    {
+        static int CountEvents(string log, string xpath)
+        {
+            int n = 0;
+            try { using (var r = new System.Diagnostics.Eventing.Reader.EventLogReader(new System.Diagnostics.Eventing.Reader.EventLogQuery(log, System.Diagnostics.Eventing.Reader.PathType.LogName, xpath))) while (r.ReadEvent() != null) n++; }
+            catch { }
+            return n;
+        }
+
+        public static GfxReport Check(Live live)
+        {
+            GfxReport rep = new GfxReport();
+            Action<string, string> row = (k, v) => { if (!string.IsNullOrWhiteSpace(v)) rep.Rows.Add(new[] { k, v.Trim() }); };
+            List<MemFinding> f = rep.Findings;
+            Mem mem = Mem.Get();
+            const string thirty = "TimeCreated[timediff(@SystemTime) <= 2592000000]";
+
+            // VRAM per adapter from the driver's registry entry
+            Dictionary<string, double> vramByName = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using (RegistryKey cls = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                    if (cls != null)
+                        foreach (string sub in cls.GetSubKeyNames().Where(n => Regex.IsMatch(n, @"^\d{4}$")))
+                            using (RegistryKey a = cls.OpenSubKey(sub))
+                            {
+                                if (a == null) continue;
+                                string desc = a.GetValue("DriverDesc") as string; object q = a.GetValue("HardwareInformation.qwMemorySize");
+                                if (desc != null) vramByName[desc] = q == null ? 0 : Convert.ToDouble(q);
+                            }
+            }
+            catch { }
+            // graphics memory in use now
+            double ded = 0, sha = 0;
+            try
+            {
+                var cat = new PerformanceCounterCategory("GPU Adapter Memory");
+                foreach (string inst in cat.GetInstanceNames())
+                {
+                    using (var d = new PerformanceCounter("GPU Adapter Memory", "Dedicated Usage", inst)) ded += d.NextValue();
+                    using (var s = new PerformanceCounter("GPU Adapter Memory", "Shared Usage", inst)) sha += s.NextValue();
+                }
+            }
+            catch { }
+
+            try
+            {
+                using (var s = new System.Management.ManagementObjectSearcher("SELECT Name, AdapterCompatibility, DriverVersion, DriverDate, CurrentHorizontalResolution, CurrentVerticalResolution, CurrentRefreshRate, ConfigManagerErrorCode FROM Win32_VideoController"))
+                    foreach (System.Management.ManagementBaseObject c in s.Get())
+                    {
+                        string name = Convert.ToString(c["Name"]); double vram; vramByName.TryGetValue(name ?? "", out vram);
+                        bool integrated = vram < 512.0 * 1048576 && (Regex.IsMatch(name ?? "", @"Intel|UHD|Iris|Radeon\(TM\) Graphics|Vega|Adreno") || vram == 0);
+                        row("Graphics card", name);
+                        row("Type", integrated ? "Built into the processor (integrated) - it shares the main memory" : "Separate graphics card (dedicated) with its own memory");
+                        row("Graphics memory", integrated ? "No separate memory: it borrows up to " + (mem.TotalGB / 2).ToString("F1", App.Inv) + " GB of the " + mem.TotalGB.ToString(App.Inv) + " GB main memory when needed" : Math.Round(vram / 1073741824.0) + " GB of its own (VRAM)");
+                        row("Maker", Convert.ToString(c["AdapterCompatibility"]));
+                        string dd = Convert.ToString(c["DriverDate"]);
+                        if (!string.IsNullOrEmpty(dd))
+                        {
+                            DateTime d = System.Management.ManagementDateTimeConverter.ToDateTime(dd);
+                            int age = (int)((DateTime.Now - d).TotalDays / 30);
+                            row("Driver", "version " + c["DriverVersion"] + ", dated " + d.ToString("d MMM yyyy", App.Inv) + " (" + age + " months old)");
+                            if (age >= 9) f.Add(new MemFinding("Attention", "The graphics driver is " + age + " months old", "Newer drivers fix display, sleep/wake and black-screen problems and improve speed. Press \"Update graphics driver\"."));
+                        }
+                        if (c["CurrentHorizontalResolution"] != null) row("Screen", c["CurrentHorizontalResolution"] + " x " + c["CurrentVerticalResolution"] + " at " + c["CurrentRefreshRate"] + " Hz");
+                        int code = c["ConfigManagerErrorCode"] == null ? 0 : Convert.ToInt32(c["ConfigManagerErrorCode"]);
+                        row("Status", code == 0 ? "Working normally" : "Problem (Windows device code " + code + ")");
+                        if (code != 0) f.Add(new MemFinding("Problem", "Windows reports a problem with " + name + " (code " + code + ")", "Open \"Device Manager\", right-click the display adapter and choose \"Update driver\", or reinstall the driver from the computer maker."));
+                    }
+            }
+            catch { }
+            row("Using now", live.Gpu + "% busy; " + Math.Round((ded + sha) / 1048576) + " MB of memory in use by graphics" + (ded > 0 ? " (" + Math.Round(ded / 1048576) + " MB on the card)" : ""));
+            int hws = -1;
+            try { using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers")) if (k != null && k.GetValue("HwSchMode") != null) hws = Convert.ToInt32(k.GetValue("HwSchMode")); } catch { }
+            row("GPU scheduling", hws == 2 ? "Hardware-accelerated (on)" : hws == 1 ? "Off" : "Windows default");
+            if (sha > 1.5 * 1073741824) f.Add(new MemFinding("Attention", "Graphics is borrowing " + (sha / 1073741824).ToString("F1", App.Inv) + " GB of main memory", "Many browser tabs with video, games or photo/video editing use graphics memory. Closing them frees main memory too."));
+
+            // problems recorded by Windows
+            int resets = CountEvents("System", "*[System[Provider[@Name='Display'] and (EventID=4101) and " + thirty + "]]");
+            if (resets > 0) f.Add(new MemFinding(resets >= 5 ? "Problem" : "Attention", "The display driver stopped responding " + resets + " time(s) in the last 30 days", "Windows restarted it each time (the screen may have gone black or flickered). Update the graphics driver; if it continues, run the \"DirectX test\" and contact the computer maker."));
+            int lke = 0;
+            try
+            {
+                var q = new System.Diagnostics.Eventing.Reader.EventLogQuery("Application", System.Diagnostics.Eventing.Reader.PathType.LogName, "*[System[Provider[@Name='Windows Error Reporting'] and " + thirty + "]]");
+                using (var r = new System.Diagnostics.Eventing.Reader.EventLogReader(q))
+                {
+                    System.Diagnostics.Eventing.Reader.EventRecord e;
+                    while ((e = r.ReadEvent()) != null)
+                    {
+                        string t = ""; try { t = e.FormatDescription() ?? ""; } catch { }
+                        if (t.Contains("LiveKernelEvent") && Regex.IsMatch(t, @"P1:\s*(141|117|193|1b0|1a1)\b")) lke++;
+                    }
+                }
+            }
+            catch { }
+            if (lke > 0) f.Add(new MemFinding(lke >= 20 ? "Attention" : "Tip", "Windows recorded " + lke + " graphics error snapshot(s) in the last 30 days (about " + Math.Max(1, lke / 30) + " a day)", "These are reports the graphics system makes when something goes wrong behind the scenes, often while the screen sleeps or wakes. A newer graphics driver usually fixes them."));
+            int forced = CountEvents("System", "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41) and " + thirty + "]]");
+            if (forced >= 2) f.Add(new MemFinding("Attention", "Switched off by force " + forced + " times in 30 days (black screen or freeze)", "First try \"Reset display\" (or Windows + Ctrl + Shift + B) when the screen is black. Turning off Fast Startup also helps: Report & Tips > Power button settings."));
+            if (!f.Any(x => x.Level == "Problem" || x.Level == "Attention")) f.Add(new MemFinding("Good", "No graphics problems found", "The graphics card and its driver look healthy."));
+            f.Add(new MemFinding("Tip", "Caring for your graphics", "Keep the graphics driver up to date (every few months). Keep the air vents clear and use the laptop on a hard surface so it does not overheat - heat makes graphics slow down or crash. Use the computer maker's driver rather than a generic one. Close video-heavy browser tabs you are not watching."));
+            rep.Status = f.Any(x => x.Level == "Problem") ? "Problem" : f.Any(x => x.Level == "Attention") ? "Attention" : "Good";
+            return rep;
+        }
+    }
+
     // ================================================================ memory health
     // Looks for memory that needs attention: hardware errors, crashes, Windows "low memory" warnings,
     // memory full for a long time, programs that keep growing (memory leaks) and page-file settings.
@@ -1184,7 +1304,7 @@ namespace PCCare
 
             tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point((int)(14 * S), (int)(5 * S)) };
             Controls.Add(tabs);
-            BuildDashboard(); BuildPc(); BuildStartup(); BuildRunning(); BuildMemory(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
+            BuildDashboard(); BuildPc(); BuildStartup(); BuildRunning(); BuildMemory(); BuildGraphics(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
             tabs.SelectedIndexChanged += OnTabChanged;
             BuildTray();
             set.ApplyStartup();
@@ -1613,6 +1733,47 @@ namespace PCCare
             try { Process.Start(new ProcessStartInfo("mdsched.exe") { UseShellExecute = true }); } catch { MessageBox.Show("Windows Memory Diagnostic was not started.", "PC Care"); }
         }
 
+        // ---------- Graphics
+        TabPage tGfx; Label lblGfxStatus; ListView lvGfx; RichTextBox txtGfx;
+        void BuildGraphics()
+        {
+            tGfx = NewTab("Graphics");
+            lblGfxStatus = new Label { Text = "Checking your graphics...", Font = big, Dock = DockStyle.Top, Height = (int)(40 * S), Padding = new Padding((int)(6 * S), (int)(8 * S), 0, 0) };
+            lvGfx = new ListView { View = View.Details, FullRowSelect = true, HeaderStyle = ColumnHeaderStyle.None, Dock = DockStyle.Top, Height = (int)(230 * S) };
+            lvGfx.Columns.Add("Item", (int)(200 * S)); lvGfx.Columns.Add("Details", (int)(680 * S));
+            txtGfx = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = SystemColors.Window };
+            FlowLayoutPanel bar = BottomBar(
+                Btn("Reset display", OnGfxReset),
+                Btn("Update graphics driver", delegate { try { Process.Start("ms-settings:windowsupdate-optionalupdates"); } catch { } MessageBox.Show("Look under Optional updates > Driver updates for a display driver. Your computer maker's support app (for example HP Support Assistant) or website is the other good source.", "PC Care"); }),
+                Btn("DirectX test", delegate { MessageBox.Show("The DirectX Diagnostic Tool opens. Wait for the green bar at the bottom to finish, then look at the 'Display' tab: the 'Notes' box should say 'No problems found'.", "PC Care"); try { Process.Start("dxdiag.exe"); } catch { } }),
+                Btn("Device Manager", delegate { try { Process.Start("devmgmt.msc"); } catch { } }),
+                Btn("Graphics settings", delegate { try { Process.Start("ms-settings:display-advancedgraphics"); } catch { } }));
+            tGfx.Controls.Add(txtGfx); tGfx.Controls.Add(lvGfx); tGfx.Controls.Add(lblGfxStatus); tGfx.Controls.Add(bar);
+            txtGfx.BringToFront();
+        }
+        void LoadGraphics()
+        {
+            GfxReport r = Graphics2.Check(live);
+            lblGfxStatus.Text = r.Status == "Problem" ? "Graphics has a problem - see below" : r.Status == "Attention" ? "Graphics needs attention" : "Graphics is healthy";
+            lblGfxStatus.ForeColor = r.Status == "Problem" ? Red : r.Status == "Attention" ? Amber : Green;
+            lvGfx.BeginUpdate(); lvGfx.Items.Clear(); foreach (string[] x in r.Rows) lvGfx.Items.Add(new ListViewItem(x)); lvGfx.EndUpdate();
+            txtGfx.Clear();
+            string[] order = { "Problem", "Attention", "Good", "Tip" };
+            foreach (MemFinding x in r.Findings.OrderBy(x => Array.IndexOf(order, x.Level)))
+            {
+                txtGfx.SelectionFont = bold;
+                txtGfx.SelectionColor = x.Level == "Problem" ? Red : x.Level == "Attention" ? Amber : x.Level == "Good" ? Green : Color.FromArgb(37, 99, 235);
+                txtGfx.AppendText("[" + x.Level + "]  " + x.Title + "\n");
+                txtGfx.SelectionFont = Font; txtGfx.SelectionColor = SystemColors.WindowText;
+                txtGfx.AppendText(x.Detail + "\n\n");
+            }
+            tGfx.Text = r.Status == "Good" ? "Graphics" : "Graphics (!)";
+        }
+        void OnGfxReset(object sender, EventArgs e)
+        {
+            if (MessageBox.Show("This restarts the graphics driver, the same as pressing Windows + Ctrl + Shift + B.\n\nThe screen goes black for a second and you may hear a beep. Nothing is closed or lost.\n\nUse it when the screen is frozen, flickering or shows the wrong picture.", "PC Care", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) == DialogResult.OK) Native.ResetDisplay();
+        }
+
         // ---------- Uninstall
         void BuildUninstall()
         {
@@ -1738,6 +1899,7 @@ namespace PCCare
             else if (t == tRun) Busy(LoadRunning);
             else if (t == tMem) Busy(LoadMemory);
             else if (t == tPc && lvPc.Items.Count == 0) Busy(LoadPc);
+            else if (t == tGfx) Busy(LoadGraphics);
             else if (t == tUn && !loadedUn) { lvUn.Items.Clear(); lvUn.Items.Add("Loading the list of installed programs..."); lvUn.Refresh(); Busy(LoadPrograms); }
             else if (t == tNet) LoadNet();
             else if (t == tRep && txtTips.TextLength == 0) Busy(LoadTips);
