@@ -1583,22 +1583,77 @@ namespace PCCare
             bold = new Font("Segoe UI", 10f, FontStyle.Bold); big = new Font("Segoe UI", 13f, FontStyle.Bold);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-            Size = new Size(Math.Min((int)(980 * S), wa.Width - 10), Math.Min((int)(700 * S), wa.Height - 10));
-            MinimumSize = new Size((int)(700 * S), (int)(480 * S));
+            Size = new Size(Math.Min((int)(1140 * S), wa.Width - 10), Math.Min((int)(720 * S), wa.Height - 10));
+            MinimumSize = new Size((int)(900 * S), (int)(560 * S));
             StartPosition = FormStartPosition.CenterScreen;
 
-            tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point((int)(14 * S), (int)(5 * S)), Multiline = true };
-            Controls.Add(tabs);
+            // pages live in a TabControl with hidden headers; the grouped side menu chooses them
+            tabs = new TabControl { Dock = DockStyle.Fill, Appearance = TabAppearance.FlatButtons, ItemSize = new Size(0, 1), SizeMode = TabSizeMode.Fixed };
             BuildDashboard(); BuildPc(); BuildStartup(); BuildRunning(); BuildMemory(); BuildGraphics(); BuildBios(); BuildExtraChecks(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
+            BuildMenu();
             tabs.SelectedIndexChanged += OnTabChanged;
+            tabs.SelectedIndexChanged += delegate { UpdateMenu(); };
             BuildTray();
             set.ApplyStartup();
 
             live.Update(); live.UpdateGpu(); live.UpdateDisk();
             timer = new System.Windows.Forms.Timer { Interval = 2000 };
             timer.Tick += OnTick; timer.Start();
-            Shown += delegate { if (startTab == "startup") tabs.SelectedTab = tStart; OnTick(null, EventArgs.Empty); };
+            Shown += delegate { tabs.SelectedTab = startTab == "startup" ? tStart : tDash; UpdateMenu(); OnTick(null, EventArgs.Empty); };
             FormClosing += OnFormClosing;
+        }
+
+        // ---------- grouped side menu with a page heading
+        class MenuItem2 { public TabPage Page; public string Name, Group; public Button Button; }
+        readonly List<MenuItem2> menu = new List<MenuItem2>();
+        Label lblGroup, lblPage;
+        static readonly Color NavBack = Color.FromArgb(243, 245, 248), NavSel = Color.FromArgb(222, 240, 236), Teal = Color.FromArgb(13, 148, 136), NavText = Color.FromArgb(40, 44, 52);
+        void BuildMenu()
+        {
+            var groups = new List<Tuple<string, Tuple<TabPage, string>[]>> {
+                Tuple.Create("Overview", new[] { Tuple.Create(tDash, "Dashboard"), Tuple.Create(tPc, "My PC") }),
+                Tuple.Create("Speed up", new[] { Tuple.Create(tStart, "Startup apps"), Tuple.Create(tRun, "Running apps"), Tuple.Create(tUn, "Uninstall programs"), Tuple.Create(tNet, "Internet speed") }),
+                Tuple.Create("Health checks", new[] { Tuple.Create(tMem, "Memory"), Tuple.Create(tGfx, "Graphics"), Tuple.Create(tBios, "BIOS"), Tuple.Create(Check("Audio"), "Audio"), Tuple.Create(Check("Battery"), "Battery"), Tuple.Create(Check("System"), "Windows system") }),
+                Tuple.Create("Safety", new[] { Tuple.Create(Check("Security & AI safety"), "Security & AI safety") }),
+                Tuple.Create("Reports", new[] { Tuple.Create(tRep, "Report & tips"), Tuple.Create(tSet, "Settings") }) };
+            FlowLayoutPanel nav = new FlowLayoutPanel { Dock = DockStyle.Left, Width = (int)(210 * S), FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, BackColor = NavBack, Padding = new Padding((int)(8 * S), (int)(10 * S), (int)(8 * S), (int)(10 * S)) };
+            Font groupFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+            foreach (var g in groups)
+            {
+                nav.Controls.Add(new Label { Text = g.Item1.ToUpperInvariant(), AutoSize = true, ForeColor = Grey, Font = groupFont, Margin = new Padding((int)(6 * S), (int)(10 * S), 0, (int)(3 * S)) });
+                foreach (var it in g.Item2)
+                {
+                    if (it.Item1 == null) continue;
+                    MenuItem2 m = new MenuItem2 { Page = it.Item1, Name = it.Item2, Group = g.Item1 };
+                    Button b = new Button { Text = "   " + it.Item2, FlatStyle = FlatStyle.Flat, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false, Width = (int)(186 * S), Height = (int)(31 * S), Margin = new Padding(0, 1, 0, 1), BackColor = NavBack, Cursor = Cursors.Hand };
+                    b.FlatAppearance.BorderSize = 0; b.FlatAppearance.MouseOverBackColor = Color.FromArgb(230, 235, 241);
+                    b.Click += delegate { tabs.SelectedTab = m.Page; };
+                    m.Button = b; menu.Add(m); nav.Controls.Add(b);
+                }
+            }
+            Panel head = new Panel { Dock = DockStyle.Top, Height = (int)(58 * S), BackColor = Color.White };
+            lblGroup = new Label { AutoSize = true, Location = new Point((int)(16 * S), (int)(6 * S)), ForeColor = Grey, Font = groupFont };
+            lblPage = new Label { AutoSize = true, UseMnemonic = false, Location = new Point((int)(14 * S), (int)(24 * S)), Font = new Font("Segoe UI", 15f, FontStyle.Bold) };
+            head.Controls.Add(lblGroup); head.Controls.Add(lblPage);
+            Panel right = new Panel { Dock = DockStyle.Fill };
+            right.Controls.Add(tabs);
+            right.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 1, BackColor = Color.FromArgb(222, 226, 232) });
+            right.Controls.Add(head);
+            Controls.Add(right);
+            Controls.Add(new Panel { Dock = DockStyle.Left, Width = 1, BackColor = Color.FromArgb(222, 226, 232) });
+            Controls.Add(nav);
+            System.Windows.Forms.Timer t = new System.Windows.Forms.Timer { Interval = 1500 }; t.Tick += delegate { UpdateMenu(); }; t.Start();
+        }
+        TabPage Check(string title) { CheckTab c = checkTabs.FirstOrDefault(x => x.Title == title); return c == null ? null : c.Tab; }
+        void UpdateMenu()
+        {
+            foreach (MenuItem2 m in menu)
+            {
+                bool warn = m.Page.Text.EndsWith("(!)");
+                m.Button.Text = "   " + m.Name + (warn ? "  (!)" : "");
+                if (m.Page == tabs.SelectedTab) { m.Button.BackColor = NavSel; m.Button.ForeColor = Teal; m.Button.Font = bold; lblGroup.Text = m.Group.ToUpperInvariant(); lblPage.Text = m.Name; }
+                else { m.Button.BackColor = NavBack; m.Button.ForeColor = warn ? Amber : NavText; m.Button.Font = Font; }
+            }
         }
 
         // start hidden near the clock when Windows starts PC Care
