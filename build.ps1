@@ -1,4 +1,4 @@
-# Builds dist\PCCare.exe and dist\PCCare-Setup.exe with the C# compiler that ships with Windows
+﻿# Builds dist\PCCare.exe and dist\PCCare-Setup.exe with the C# compiler that ships with Windows
 # (.NET Framework 4.x - no SDK or downloads needed), then dist\PC-Care.zip for release.
 # Works the same on a Windows PC and on GitHub Actions (windows-latest).
 $ErrorActionPreference = 'Stop'
@@ -9,7 +9,7 @@ $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { throw "C# compiler not found at $csc" }
 
 $refs = '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Xml.dll', '/r:Microsoft.CSharp.dll'
-$common = '/nologo', '/target:winexe', '/optimize+', '/platform:anycpu', '/deterministic', "/win32icon:$(Join-Path $src 'pccare.ico')", "/win32manifest:$(Join-Path $src 'app.manifest')"
+$common = '/nologo', '/target:winexe', '/optimize+', '/platform:anycpu', "/win32icon:$(Join-Path $src 'pccare.ico')", "/win32manifest:$(Join-Path $src 'app.manifest')"
 
 & $csc @common @refs "/out:$(Join-Path $dist 'PCCare.exe')" (Join-Path $src 'PCCare.cs') (Join-Path $src 'Common.cs')
 if ($LASTEXITCODE) { throw 'PCCare.exe failed to compile' }
