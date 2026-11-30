@@ -1038,6 +1038,76 @@ namespace PCCare
         }
     }
 
+    // ================================================================ BIOS / firmware
+    // BIOS details and age, Secure Boot, TPM, firmware security updates that failed, and safe-update advice.
+    static class Bios
+    {
+        static int CountEvents(string xpath)
+        {
+            int n = 0;
+            try { using (var r = new System.Diagnostics.Eventing.Reader.EventLogReader(new System.Diagnostics.Eventing.Reader.EventLogQuery("System", System.Diagnostics.Eventing.Reader.PathType.LogName, xpath))) while (r.ReadEvent() != null) n++; }
+            catch { }
+            return n;
+        }
+        static System.Management.ManagementBaseObject One(string q)
+        {
+            try { using (var s = new System.Management.ManagementObjectSearcher(q)) foreach (System.Management.ManagementBaseObject o in s.Get()) return o; } catch { }
+            return null;
+        }
+
+        public static GfxReport Check()
+        {
+            GfxReport rep = new GfxReport();
+            Action<string, string> row = (k, v) => { if (!string.IsNullOrWhiteSpace(v)) rep.Rows.Add(new[] { k, v.Trim() }); };
+            List<MemFinding> f = rep.Findings;
+            const string thirty = "TimeCreated[timediff(@SystemTime) <= 2592000000]";
+            var b = One("SELECT Manufacturer, SMBIOSBIOSVersion, ReleaseDate, EmbeddedControllerMajorVersion, EmbeddedControllerMinorVersion FROM Win32_BIOS");
+            var cs = One("SELECT Manufacturer, Model FROM Win32_ComputerSystem");
+            var bb = One("SELECT Manufacturer, Product FROM Win32_BaseBoard");
+            string maker = cs == null ? "" : Convert.ToString(cs["Manufacturer"]), model = cs == null ? "" : Convert.ToString(cs["Model"]);
+            row("Computer", model.StartsWith(maker, StringComparison.OrdinalIgnoreCase) ? model : maker + " " + model);
+            int ageM = -1;
+            if (b != null)
+            {
+                row("BIOS version", Convert.ToString(b["SMBIOSBIOSVersion"]));
+                if (b["ReleaseDate"] != null)
+                {
+                    DateTime d = System.Management.ManagementDateTimeConverter.ToDateTime(Convert.ToString(b["ReleaseDate"]));
+                    ageM = (int)((DateTime.Now - d).TotalDays / 30);
+                    row("BIOS date", d.ToString("d MMM yyyy", App.Inv) + " (" + ageM + " months old)");
+                }
+                row("BIOS maker", Convert.ToString(b["Manufacturer"]));
+                if (b["EmbeddedControllerMajorVersion"] != null && Convert.ToInt32(b["EmbeddedControllerMajorVersion"]) != 255)
+                    row("Embedded controller", b["EmbeddedControllerMajorVersion"] + "." + b["EmbeddedControllerMinorVersion"] + " (handles keyboard, battery and fans)");
+            }
+            if (bb != null) row("Motherboard", bb["Manufacturer"] + " " + bb["Product"]);
+            string fw = Environment.GetEnvironmentVariable("firmware_type") ?? "";
+            row("Start-up mode", fw == "UEFI" ? "UEFI (modern)" : fw != "" ? fw + " (older Legacy BIOS mode)" : "unknown");
+            int sb = -1;
+            try { using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\SecureBoot\State")) if (k != null && k.GetValue("UEFISecureBootEnabled") != null) sb = Convert.ToInt32(k.GetValue("UEFISecureBootEnabled")); } catch { }
+            row("Secure Boot", sb == 1 ? "On - only trusted software can start the computer" : sb == 0 ? "Off" : "Not supported");
+            var tpm = One("SELECT Name, Status FROM Win32_PnPEntity WHERE PNPClass = 'SecurityDevices' AND Name LIKE '%Trusted Platform%'");
+            string tpmStatus = tpm == null ? null : Convert.ToString(tpm["Status"]);
+            row("Security chip (TPM)", tpm == null ? "Not found" : tpm["Name"] + " - " + (tpmStatus == "OK" ? "working" : tpmStatus));
+
+            if (ageM >= 12) f.Add(new MemFinding("Attention", "The BIOS is " + ageM + " months old", "Computer makers release BIOS updates that fix sleep/wake, battery, black-screen and security problems. Press \"Check for BIOS update\"."));
+            else if (ageM >= 6) f.Add(new MemFinding("Tip", "The BIOS is " + ageM + " months old", "Worth checking for an update now and then: press \"Check for BIOS update\"."));
+            else if (ageM >= 0) f.Add(new MemFinding("Good", "The BIOS is recent (" + ageM + " months old)", "No update is needed for age alone."));
+            int sbFail = CountEvents("*[System[Provider[@Name='Microsoft-Windows-TPM-WMI'] and (EventID=1795 or EventID=1796 or EventID=1797 or EventID=1798 or EventID=1799 or EventID=1801 or EventID=1802 or EventID=1803 or EventID=1032 or EventID=1033) and " + thirty + "]]");
+            if (sbFail > 0) f.Add(new MemFinding("Attention", "Windows could not install a Secure Boot security update (" + sbFail + " tries in the last 30 days)", "The computer's firmware refused the update. Microsoft is replacing the Secure Boot certificates that protect start-up, and computers need a BIOS update from their maker to accept them. Press \"Check for BIOS update\" and install any BIOS (firmware) update offered."));
+            if (sb == 0) f.Add(new MemFinding("Attention", "Secure Boot is off", "Secure Boot protects the computer from harmful software that loads before Windows. It can be switched on in the BIOS settings (\"Open BIOS settings\"); ask for help if you are not sure."));
+            if (fw != "" && fw != "UEFI") f.Add(new MemFinding("Tip", "The computer starts in older Legacy BIOS mode", "Modern Windows works best in UEFI mode. Changing it needs care - ask a technician."));
+            if (tpm == null) f.Add(new MemFinding("Attention", "No security chip (TPM) found", "Windows 11 needs a TPM. It may be switched off in the BIOS settings."));
+            else if (tpmStatus != "OK") f.Add(new MemFinding("Attention", "The security chip (TPM) reports: " + tpmStatus, "Open \"Device security\" in Windows Security for details."));
+            int forced = CountEvents("*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41) and " + thirty + "]]");
+            if (forced >= 2) f.Add(new MemFinding("Tip", "Black screen or freezes on start / wake", "The computer was switched off by force " + forced + " times in 30 days. Besides the graphics driver, BIOS updates often fix sleep and wake problems on laptops."));
+            if (!f.Any(x => x.Level == "Problem" || x.Level == "Attention")) f.Add(new MemFinding("Good", "No BIOS problems found", "Secure Boot and the security chip are working."));
+            f.Add(new MemFinding("Tip", "Updating the BIOS safely", "Only use the computer maker's app or website for your exact model. Plug in the charger first, close your programs, and do NOT switch off or close the lid while it updates - the screen may go black and the computer may restart several times. It takes about 5-15 minutes."));
+            rep.Status = f.Any(x => x.Level == "Problem") ? "Problem" : f.Any(x => x.Level == "Attention") ? "Attention" : "Good";
+            return rep;
+        }
+    }
+
     // ================================================================ memory health
     // Looks for memory that needs attention: hardware errors, crashes, Windows "low memory" warnings,
     // memory full for a long time, programs that keep growing (memory leaks) and page-file settings.
@@ -1304,7 +1374,7 @@ namespace PCCare
 
             tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point((int)(14 * S), (int)(5 * S)) };
             Controls.Add(tabs);
-            BuildDashboard(); BuildPc(); BuildStartup(); BuildRunning(); BuildMemory(); BuildGraphics(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
+            BuildDashboard(); BuildPc(); BuildStartup(); BuildRunning(); BuildMemory(); BuildGraphics(); BuildBios(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
             tabs.SelectedIndexChanged += OnTabChanged;
             BuildTray();
             set.ApplyStartup();
@@ -1774,6 +1844,42 @@ namespace PCCare
             if (MessageBox.Show("This restarts the graphics driver, the same as pressing Windows + Ctrl + Shift + B.\n\nThe screen goes black for a second and you may hear a beep. Nothing is closed or lost.\n\nUse it when the screen is frozen, flickering or shows the wrong picture.", "PC Care", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) == DialogResult.OK) Native.ResetDisplay();
         }
 
+        // ---------- BIOS
+        TabPage tBios; Label lblBiosStatus; ListView lvBios; RichTextBox txtBios;
+        void BuildBios()
+        {
+            tBios = NewTab("BIOS");
+            lblBiosStatus = new Label { Text = "Checking the BIOS...", Font = big, Dock = DockStyle.Top, Height = (int)(40 * S), Padding = new Padding((int)(6 * S), (int)(8 * S), 0, 0) };
+            lvBios = new ListView { View = View.Details, FullRowSelect = true, HeaderStyle = ColumnHeaderStyle.None, Dock = DockStyle.Top, Height = (int)(236 * S) };
+            lvBios.Columns.Add("Item", (int)(200 * S)); lvBios.Columns.Add("Details", (int)(680 * S));
+            txtBios = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = SystemColors.Window };
+            FlowLayoutPanel bar = BottomBar(
+                Btn("Check for BIOS update", delegate { try { Process.Start("ms-settings:windowsupdate-optionalupdates"); } catch { } MessageBox.Show("Look under Optional updates for a firmware (BIOS) update. Your computer maker's support app (for example HP Support Assistant) or website for your exact model is the other safe source. Never download a BIOS from other websites.", "PC Care"); }),
+                Btn("System Information", delegate { try { Process.Start("msinfo32.exe"); } catch { } }),
+                Btn("Device security", delegate { try { Process.Start("windowsdefender://devicesecurity"); } catch { } }),
+                Btn("Open BIOS settings", delegate { MessageBox.Show("To open the BIOS settings: in the window that opens, next to 'Advanced startup' press 'Restart now', then choose Troubleshoot > Advanced options > UEFI Firmware Settings > Restart.\n\nSave your work first. Only change BIOS settings if you know what they do.", "PC Care"); try { Process.Start("ms-settings:recovery"); } catch { } }));
+            tBios.Controls.Add(txtBios); tBios.Controls.Add(lvBios); tBios.Controls.Add(lblBiosStatus); tBios.Controls.Add(bar);
+            txtBios.BringToFront();
+        }
+        void LoadBios()
+        {
+            GfxReport r = Bios.Check();
+            lblBiosStatus.Text = r.Status == "Problem" ? "BIOS has a problem - see below" : r.Status == "Attention" ? "BIOS needs attention" : "BIOS is fine";
+            lblBiosStatus.ForeColor = r.Status == "Problem" ? Red : r.Status == "Attention" ? Amber : Green;
+            lvBios.BeginUpdate(); lvBios.Items.Clear(); foreach (string[] x in r.Rows) lvBios.Items.Add(new ListViewItem(x)); lvBios.EndUpdate();
+            txtBios.Clear();
+            string[] order = { "Problem", "Attention", "Good", "Tip" };
+            foreach (MemFinding x in r.Findings.OrderBy(x => Array.IndexOf(order, x.Level)))
+            {
+                txtBios.SelectionFont = bold;
+                txtBios.SelectionColor = x.Level == "Problem" ? Red : x.Level == "Attention" ? Amber : x.Level == "Good" ? Green : Color.FromArgb(37, 99, 235);
+                txtBios.AppendText("[" + x.Level + "]  " + x.Title + "\n");
+                txtBios.SelectionFont = Font; txtBios.SelectionColor = SystemColors.WindowText;
+                txtBios.AppendText(x.Detail + "\n\n");
+            }
+            tBios.Text = r.Status == "Good" ? "BIOS" : "BIOS (!)";
+        }
+
         // ---------- Uninstall
         void BuildUninstall()
         {
@@ -1900,6 +2006,7 @@ namespace PCCare
             else if (t == tMem) Busy(LoadMemory);
             else if (t == tPc && lvPc.Items.Count == 0) Busy(LoadPc);
             else if (t == tGfx) Busy(LoadGraphics);
+            else if (t == tBios) Busy(LoadBios);
             else if (t == tUn && !loadedUn) { lvUn.Items.Clear(); lvUn.Items.Add("Loading the list of installed programs..."); lvUn.Refresh(); Busy(LoadPrograms); }
             else if (t == tNet) LoadNet();
             else if (t == tRep && txtTips.TextLength == 0) Busy(LoadTips);
