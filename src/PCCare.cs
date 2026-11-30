@@ -1,0 +1,1393 @@
+﻿// PC Care - see what slows this PC down and control it yourself.
+// Dashboard, Startup apps (on/off at boot, start/stop now), Running apps, Uninstall, Network test, Report & Tips.
+// Nothing happens automatically: every change is made only when the user clicks a button.
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+using System.Xml;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("PC Care")]
+[assembly: AssemblyDescription("See what slows your PC; control startup apps, running apps and installed programs")]
+[assembly: AssemblyCompany("PC Care")]
+[assembly: AssemblyProduct("PC Care")]
+[assembly: AssemblyCopyright("2026")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+
+namespace PCCare
+{
+    static class App
+    {
+        public static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+        public static string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PC Care");
+        public static string ReportDir = Path.Combine(DataDir, "reports");
+        public static string HistoryCsv = Path.Combine(DataDir, "history.csv");
+        public static string NetCsv = Path.Combine(DataDir, "nettests.csv");
+        public static bool IsAdmin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+
+        [STAThread]
+        static int Main(string[] args)
+        {
+            if (args.Length > 0 && args[0].Equals("/uninstall", StringComparison.OrdinalIgnoreCase)) return Uninstaller.Run(args);
+            try { Directory.CreateDirectory(ReportDir); } catch { }
+            try { string old = Path.Combine(Path.GetTempPath(), "PCCare-uninstall.exe"); if (File.Exists(old)) File.Delete(old); } catch { }
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            bool created;
+            Mutex m = new Mutex(true, "Local\\PCCareApp", out created);
+            if (!created)
+            {
+                // already running (maybe hidden near the clock): ask it to show its window
+                try { EventWaitHandle.OpenExisting("Local\\PCCareAppShow").Set(); }
+                catch { MessageBox.Show("PC Care is already open - look for its icon near the clock.", "PC Care"); }
+                return 0;
+            }
+            EventWaitHandle show = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\PCCareAppShow");
+            string tab = (args.Length > 1 && args[0] == "--tab") ? args[1] : "";
+            bool minimized = args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
+            MainForm f = new MainForm(tab, minimized, show);
+            Application.Run(f);
+            m.ReleaseMutex(); m.Dispose();
+            if (f.RestartAsAdmin)
+            {
+                try { Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--tab startup") { Verb = "runas", UseShellExecute = true }); }
+                catch { MessageBox.Show("Administrator mode was not started.", "PC Care"); Process.Start(Application.ExecutablePath); }
+            }
+            return 0;
+        }
+    }
+
+    // ================================================================ measuring
+    static class Native
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public class MEMSTAT { public uint dwLength = 64; public uint dwMemoryLoad; public ulong ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual; }
+        [DllImport("kernel32.dll")] public static extern bool GlobalMemoryStatusEx([In, Out] MEMSTAT m);
+        [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int SHLoadIndirectString(string src, StringBuilder outBuf, int cch, IntPtr reserved);
+        [DllImport("psapi.dll")] public static extern bool EmptyWorkingSet(IntPtr h);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+        [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO l);
+        public static uint IdleSeconds() { LASTINPUTINFO l = new LASTINPUTINFO(); l.cbSize = (uint)Marshal.SizeOf(l); GetLastInputInfo(ref l); return ((uint)Environment.TickCount - l.dwTime) / 1000; }
+        public static string ForegroundApp()
+        {
+            try { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); if (pid != 0) return Process.GetProcessById((int)pid).ProcessName; } catch { }
+            return null;
+        }
+        public static string Indirect(string s)
+        {
+            if (string.IsNullOrEmpty(s) || !s.StartsWith("@")) return s;
+            StringBuilder sb = new StringBuilder(1024);
+            return SHLoadIndirectString(s, sb, sb.Capacity, IntPtr.Zero) == 0 ? sb.ToString() : null;
+        }
+    }
+
+    class Mem
+    {
+        public int Pct, FreeMB, Commit; public double TotalGB, UsedGB;
+        public static Mem Get()
+        {
+            Native.MEMSTAT m = new Native.MEMSTAT();
+            Native.GlobalMemoryStatusEx(m);
+            Mem r = new Mem();
+            r.Pct = (int)m.dwMemoryLoad;
+            r.TotalGB = Math.Round(m.ullTotalPhys / 1073741824.0, 1);
+            r.UsedGB = Math.Round((m.ullTotalPhys - m.ullAvailPhys) / 1073741824.0, 1);
+            r.FreeMB = (int)(m.ullAvailPhys / 1048576);
+            r.Commit = (int)(100.0 * ((double)m.ullTotalPageFile - m.ullAvailPageFile) / Math.Max(1.0, (double)m.ullTotalPageFile));
+            return r;
+        }
+    }
+
+    class Live
+    {
+        public int Cpu, Ram, Gpu, Disk, Commit, FreeMB, DiskFreeGB, DiskTotalGB; public double UsedGB, TotalGB; public long DownKB, UpKB;
+        PerformanceCounter cpu, diskIdle;
+        Dictionary<string, CounterSample> gpuPrev = new Dictionary<string, CounterSample>();
+        long prevRx = -1, prevTx; DateTime prevT;
+
+        public Live()
+        {
+            try { cpu = new PerformanceCounter("Processor Information", "% Processor Utility", "_Total"); cpu.NextValue(); }
+            catch { try { cpu = new PerformanceCounter("Processor", "% Processor Time", "_Total"); cpu.NextValue(); } catch { cpu = null; } }
+            try { diskIdle = new PerformanceCounter("PhysicalDisk", "% Idle Time", "_Total"); diskIdle.NextValue(); } catch { diskIdle = null; }
+        }
+        public void Update()
+        {
+            if (cpu != null) { try { Cpu = (int)Math.Min(100, cpu.NextValue()); } catch { } }
+            Mem m = Mem.Get(); Ram = m.Pct; UsedGB = m.UsedGB; TotalGB = m.TotalGB; FreeMB = m.FreeMB; Commit = m.Commit;
+            if (diskIdle != null) { try { Disk = (int)Math.Min(100, Math.Max(0, 100 - diskIdle.NextValue())); } catch { } }
+            long rx = 0, tx = 0;
+            try
+            {
+                foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (n.OperationalStatus != OperationalStatus.Up || n.NetworkInterfaceType == NetworkInterfaceType.Loopback || n.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                    try { IPInterfaceStatistics st = n.GetIPStatistics(); rx += st.BytesReceived; tx += st.BytesSent; } catch { }
+                }
+            }
+            catch { }
+            DateTime now = DateTime.Now;
+            if (prevRx >= 0) { double dt = (now - prevT).TotalSeconds; if (dt > 0) { DownKB = (long)Math.Max(0, (rx - prevRx) / 1024.0 / dt); UpKB = (long)Math.Max(0, (tx - prevTx) / 1024.0 / dt); } }
+            prevRx = rx; prevTx = tx; prevT = now;
+        }
+        public void UpdateGpu()
+        {
+            try
+            {
+                InstanceDataCollection coll = new PerformanceCounterCategory("GPU Engine").ReadCategory()["Utilization Percentage"];
+                Dictionary<string, CounterSample> nw = new Dictionary<string, CounterSample>(); double sum = 0;
+                foreach (InstanceData d in coll.Values)
+                {
+                    if (d.InstanceName.IndexOf("engtype_3D", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    nw[d.InstanceName] = d.Sample; CounterSample p;
+                    if (gpuPrev.TryGetValue(d.InstanceName, out p)) sum += CounterSample.Calculate(p, d.Sample);
+                }
+                gpuPrev = nw; Gpu = (int)Math.Min(100, sum);
+            }
+            catch { }
+        }
+        public void UpdateDisk()
+        {
+            try { DriveInfo d = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory)); DiskFreeGB = (int)(d.AvailableFreeSpace / 1073741824L); DiskTotalGB = (int)(d.TotalSize / 1073741824L); } catch { }
+        }
+    }
+
+    // ================================================================ running apps
+    class AppInfo { public string Name = "", Title = "", Desc = ""; public int MB, Count; }
+
+    static class Apps
+    {
+        static readonly string[] Protected = {
+            "Idle","System","Secure System","Registry","smss","csrss","wininit","winlogon","services","lsass","svchost",
+            "fontdrvhost","dwm","explorer","sihost","ctfmon","taskhostw","RuntimeBroker","SearchHost","SearchIndexer","StartMenuExperienceHost",
+            "ShellExperienceHost","ShellHost","TextInputHost","ApplicationFrameHost","SystemSettings","LockApp","LogonUI","dllhost","conhost",
+            "WmiPrvSE","spoolsv","audiodg","Memory Compression","SecurityHealth*","MsMpEng","NisSrv","SgrmBroker","DefenderSessionHelper",
+            "powershell","pwsh","WindowsTerminal","OpenConsole","cmd","smartscreen","UserOOBEBroker","backgroundTaskHost","AggregatorHost",
+            "TiWorker","TrustedInstaller","msiexec","userinit","unsecapp","dasHost","Norton*","asw*","avast*","Rtk*","igfx*","ETDCtrl",
+            "WindowsPackageManagerServer","CrossDevice*","DesktopExtension","AppActions","PCCare*" };
+
+        public static bool IsProtected(string name)
+        {
+            foreach (string p in Protected)
+            {
+                if (p.EndsWith("*")) { if (name.StartsWith(p.TrimEnd('*'), StringComparison.OrdinalIgnoreCase)) return true; }
+                else if (name.Equals(p, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        public static List<AppInfo> List()
+        {
+            int sid = Process.GetCurrentProcess().SessionId;
+            Dictionary<string, AppInfo> g = new Dictionary<string, AppInfo>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, Process> first = new Dictionary<string, Process>(StringComparer.OrdinalIgnoreCase);
+            foreach (Process p in Process.GetProcesses())
+            {
+                try
+                {
+                    if (p.SessionId != sid) continue;
+                    string n = p.ProcessName; AppInfo a;
+                    if (!g.TryGetValue(n, out a)) { a = new AppInfo(); a.Name = n; g[n] = a; first[n] = p; }
+                    a.Count++; a.MB += (int)(p.PrivateMemorySize64 / 1048576);
+                    if (a.Title == "" && !string.IsNullOrEmpty(p.MainWindowTitle)) a.Title = p.MainWindowTitle;
+                }
+                catch { }
+            }
+            List<AppInfo> res = g.Values.Where(a => !IsProtected(a.Name) && (a.Title != "" || a.MB >= 30)).OrderByDescending(a => a.MB).ToList();
+            foreach (AppInfo a in res) { try { a.Desc = first[a.Name].MainModule.FileVersionInfo.FileDescription ?? ""; } catch { } }
+            return res;
+        }
+
+        public static int Close(string name, bool force)
+        {
+            if (IsProtected(name)) return 0;
+            int sid = Process.GetCurrentProcess().SessionId;
+            List<Process> procs = Process.GetProcessesByName(name).Where(p => { try { return p.SessionId == sid; } catch { return false; } }).ToList();
+            List<Process> windowed = procs.Where(p => { try { return p.MainWindowHandle != IntPtr.Zero; } catch { return false; } }).ToList();
+            if (!force && windowed.Count > 0) { foreach (Process p in windowed) { try { p.CloseMainWindow(); } catch { } } }
+            else { foreach (Process p in procs) { try { p.Kill(); } catch { } } }
+            return procs.Count;
+        }
+
+        public static bool Running(string name) { return Process.GetProcessesByName(name).Length > 0; }
+    }
+
+    // ================================================================ store app packages (for names, startup tasks, uninstall list)
+    class StorePkg { public string Family, FullName, Name, Display, Root, Exe, AppId, Publisher; public bool Framework, SystemApp; public DateTime Installed; }
+
+    static class Store
+    {
+        const string Repo = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+
+        static string Resolve(string raw, string full, string pkgName)
+        {
+            if (string.IsNullOrEmpty(raw)) return null;
+            if (!raw.StartsWith("ms-resource:", StringComparison.OrdinalIgnoreCase)) return raw;
+            string rest = raw.Substring(12), uri;
+            if (rest.StartsWith("//")) uri = "ms-resource:" + rest;
+            else if (rest.StartsWith("/")) uri = "ms-resource://" + pkgName + rest;
+            else uri = "ms-resource://" + pkgName + "/Resources/" + rest;
+            string r = Native.Indirect("@{" + full + "?" + uri + "}");
+            if (string.IsNullOrEmpty(r)) r = Native.Indirect("@{" + full + "?ms-resource://" + pkgName + "/" + rest + "}");
+            return string.IsNullOrEmpty(r) ? null : r;
+        }
+
+        public static Dictionary<string, StorePkg> Load()
+        {
+            Dictionary<string, StorePkg> res = new Dictionary<string, StorePkg>(StringComparer.OrdinalIgnoreCase);
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Repo))
+            {
+                if (k == null) return res;
+                foreach (string full in k.GetSubKeyNames())
+                {
+                    string[] parts = full.Split('_');
+                    if (parts.Length != 5 || parts[3] != "") continue; // skip resource packs
+                    string family = parts[0] + "_" + parts[4];
+                    try
+                    {
+                        using (RegistryKey pk = k.OpenSubKey(full))
+                        {
+                            string root = pk.GetValue("PackageRootFolder") as string;
+                            if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
+                            StorePkg s = new StorePkg { Family = family, FullName = full, Name = parts[0], Root = root };
+                            s.SystemApp = root.IndexOf(@"\SystemApps\", StringComparison.OrdinalIgnoreCase) >= 0;
+                            string manifest = Path.Combine(root, "AppxManifest.xml");
+                            string disp = null;
+                            if (File.Exists(manifest))
+                            {
+                                XmlDocument x = new XmlDocument(); x.Load(manifest);
+                                XmlNodeList fw = x.GetElementsByTagName("Framework");
+                                s.Framework = fw.Count > 0 && fw[0].InnerText.Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
+                                XmlNodeList dn = x.GetElementsByTagName("DisplayName"); if (dn.Count > 0) disp = dn[0].InnerText.Trim();
+                                XmlNodeList pn = x.GetElementsByTagName("PublisherDisplayName"); if (pn.Count > 0) s.Publisher = Resolve(pn[0].InnerText.Trim(), full, parts[0]);
+                                XmlNodeList ap = x.GetElementsByTagName("Application");
+                                if (ap.Count > 0 && ap[0].Attributes != null)
+                                {
+                                    XmlAttribute ex = ap[0].Attributes["Executable"], id = ap[0].Attributes["Id"];
+                                    if (ex != null) s.Exe = Path.GetFileNameWithoutExtension(ex.Value);
+                                    if (id != null) s.AppId = id.Value;
+                                }
+                            }
+                            s.Display = Resolve(disp, full, parts[0]) ?? Native.Indirect(pk.GetValue("DisplayName") as string) ?? parts[0];
+                            if (s.Display.StartsWith("ms-resource", StringComparison.OrdinalIgnoreCase) || s.Display.StartsWith("@")) s.Display = parts[0];
+                            try { s.Installed = Directory.GetCreationTime(root); } catch { }
+                            StorePkg old;
+                            if (!res.TryGetValue(family, out old) || old.Installed < s.Installed) res[family] = s;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return res;
+        }
+    }
+
+    // ================================================================ startup apps
+    class StartupItem
+    {
+        public string Name, Kind, Where, Command, Target, Proc, ApprKey, ApprValue, Aumid;
+        public RegistryHive Hive; public bool Enabled, NeedsAdmin, Locked, Running;
+    }
+
+    static class Startup
+    {
+        const string Approved = @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\";
+        const string StoreTasks = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData";
+
+        static RegistryKey Base(RegistryHive h) { return RegistryKey.OpenBaseKey(h, RegistryView.Registry64); }
+
+        public static string[] SplitCommand(string cmd)
+        {
+            string c = Environment.ExpandEnvironmentVariables(cmd ?? "").Trim();
+            Match m = Regex.Match(c, "^\"([^\"]+)\"\\s*(.*)$");
+            if (m.Success) return new[] { m.Groups[1].Value, m.Groups[2].Value };
+            int i = c.ToLowerInvariant().IndexOf(".exe");
+            if (i > 0) return new[] { c.Substring(0, i + 4), c.Substring(i + 4).Trim() };
+            return new[] { c, "" };
+        }
+
+        static bool ApprovedOn(RegistryHive h, string key, string val)
+        {
+            try
+            {
+                using (RegistryKey k = Base(h).OpenSubKey(key))
+                {
+                    if (k == null) return true;
+                    byte[] b = k.GetValue(val) as byte[];
+                    if (b != null && b.Length > 0) return (b[0] & 1) == 0;
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        public static List<StartupItem> List(Dictionary<string, StorePkg> pkgs)
+        {
+            List<StartupItem> items = new List<StartupItem>();
+            HashSet<string> running = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Process p in Process.GetProcesses()) { try { running.Add(p.ProcessName); } catch { } }
+
+            var runs = new[] {
+                new { Where = "This user", Hive = RegistryHive.CurrentUser, Key = @"Software\Microsoft\Windows\CurrentVersion\Run", Appr = Approved + "Run", Admin = false },
+                new { Where = "All users", Hive = RegistryHive.LocalMachine, Key = @"Software\Microsoft\Windows\CurrentVersion\Run", Appr = Approved + "Run", Admin = true },
+                new { Where = "All users", Hive = RegistryHive.LocalMachine, Key = @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", Appr = Approved + "Run32", Admin = true } };
+            foreach (var r in runs)
+            {
+                try
+                {
+                    using (RegistryKey k = Base(r.Hive).OpenSubKey(r.Key))
+                    {
+                        if (k == null) continue;
+                        foreach (string v in k.GetValueNames())
+                        {
+                            string cmd = k.GetValue(v) as string; if (cmd == null || v == "") continue;
+                            string exe = SplitCommand(cmd)[0]; string proc = Path.GetFileNameWithoutExtension(exe);
+                            items.Add(new StartupItem { Name = v, Kind = "Run", Where = r.Where, Command = cmd, Target = exe, Proc = proc, Hive = r.Hive, ApprKey = r.Appr, ApprValue = v,
+                                Enabled = ApprovedOn(r.Hive, r.Appr, v), NeedsAdmin = r.Admin, Running = running.Contains(proc) });
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            var folders = new[] {
+                new { Where = "This user", Dir = Environment.GetFolderPath(Environment.SpecialFolder.Startup), Hive = RegistryHive.CurrentUser, Admin = false },
+                new { Where = "All users", Dir = Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup), Hive = RegistryHive.LocalMachine, Admin = true } };
+            Type shType = Type.GetTypeFromProgID("WScript.Shell");
+            dynamic sh = Activator.CreateInstance(shType);
+            foreach (var f in folders)
+            {
+                if (string.IsNullOrEmpty(f.Dir) || !Directory.Exists(f.Dir)) continue;
+                foreach (string file in Directory.GetFiles(f.Dir))
+                {
+                    string fn = Path.GetFileName(file); if (fn.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue;
+                    string target = file, args = "";
+                    if (file.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) { try { dynamic l = sh.CreateShortcut(file); target = l.TargetPath; args = l.Arguments; } catch { } }
+                    string proc = Path.GetFileNameWithoutExtension(target);
+                    items.Add(new StartupItem { Name = Path.GetFileNameWithoutExtension(file), Kind = "Folder", Where = f.Where, Command = (target + " " + args).Trim(), Target = file, Proc = proc,
+                        Hive = f.Hive, ApprKey = Approved + "StartupFolder", ApprValue = fn, Enabled = ApprovedOn(f.Hive, Approved + "StartupFolder", fn), NeedsAdmin = f.Admin, Running = running.Contains(proc) });
+                }
+            }
+            try { Marshal.FinalReleaseComObject(sh); } catch { }
+
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(StoreTasks))
+                {
+                    if (k != null)
+                    {
+                        foreach (string pfn in k.GetSubKeyNames())
+                        {
+                            using (RegistryKey pk = k.OpenSubKey(pfn))
+                            {
+                                if (pk == null) continue;
+                                List<string> tasks = pk.GetSubKeyNames().Where(t => { using (RegistryKey tk = pk.OpenSubKey(t)) { return tk != null && tk.GetValue("State") != null; } }).ToList();
+                                foreach (string t in tasks)
+                                {
+                                    int state;
+                                    using (RegistryKey tk = pk.OpenSubKey(t)) { state = Convert.ToInt32(tk.GetValue("State")); }
+                                    StorePkg sp; pkgs.TryGetValue(pfn, out sp);
+                                    string name = sp != null ? sp.Display : pfn.Split('_')[0];
+                                    if (tasks.Count > 1) name += " - " + t;
+                                    string proc = sp != null ? (sp.Exe ?? "") : "";
+                                    items.Add(new StartupItem { Name = name, Kind = "Store", Where = "Store app", Command = pfn + " (" + t + ")", Target = pfn, Proc = proc,
+                                        Hive = RegistryHive.CurrentUser, ApprKey = StoreTasks + "\\" + pfn + "\\" + t, ApprValue = "State",
+                                        Enabled = state == 2 || state == 4, Locked = state == 3 || state == 4, Running = proc != "" && running.Contains(proc),
+                                        Aumid = (sp != null && sp.AppId != null) ? pfn + "!" + sp.AppId : pfn + "!App" });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return items.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        public static void Set(StartupItem it, bool on)
+        {
+            if (it.Kind == "Store")
+            {
+                if (it.Locked) throw new InvalidOperationException("controlled by a Windows policy");
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(it.ApprKey, true)) { k.SetValue("State", on ? 2 : 1, RegistryValueKind.DWord); }
+                return;
+            }
+            byte[] b = new byte[12];
+            if (on) b[0] = 2; else { b[0] = 3; BitConverter.GetBytes(DateTime.Now.ToFileTime()).CopyTo(b, 4); }
+            using (RegistryKey k = Base(it.Hive).CreateSubKey(it.ApprKey)) { k.SetValue(it.ApprValue, b, RegistryValueKind.Binary); }
+        }
+
+        public static void StartNow(StartupItem it)
+        {
+            if (it.Kind == "Store") { Process.Start("explorer.exe", "shell:AppsFolder\\" + it.Aumid); return; }
+            if (it.Kind == "Folder") { Process.Start(it.Target); return; }
+            string[] x = SplitCommand(it.Command);
+            Process.Start(new ProcessStartInfo(x[0], x[1]) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(x[0]) ?? "" });
+        }
+    }
+
+    // ================================================================ installed programs
+    class ProgramInfo { public string Name = "", Publisher = "", Installed = "", Version = "", Type = "", Uninstall = "", Id = "", Note = ""; public int SizeMB; }
+
+    static class Programs
+    {
+        static readonly Regex Keep = new Regex(@"Visual C\+\+|\.NET|Runtime|Redistributable|Driver|Realtek|Intel\(R\)|Intel |WebView2|Windows |Microsoft Update Health|Norton|HP Support|HP System|Synaptics|Elan|Hosting Bundle|Shared Framework|PC Care", RegexOptions.IgnoreCase);
+        static readonly Regex KeepStore = new Regex(@"Store|Windows|Xbox Identity|Calculator|Photos|Notepad|Terminal|Paint|Snipping|Camera|Security|App Installer|Extension|Codec|HEIF|HEVC|VP9|WebP|AV1|Raw Image|Intel|Realtek|Dolby|HP ", RegexOptions.IgnoreCase);
+
+        public static List<ProgramInfo> List(Dictionary<string, StorePkg> pkgs)
+        {
+            Dictionary<string, ProgramInfo> res = new Dictionary<string, ProgramInfo>(StringComparer.OrdinalIgnoreCase);
+            var sources = new[] {
+                new { Hive = RegistryHive.LocalMachine, Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall" },
+                new { Hive = RegistryHive.LocalMachine, Key = @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" },
+                new { Hive = RegistryHive.CurrentUser, Key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall" } };
+            foreach (var s in sources)
+            {
+                try
+                {
+                    using (RegistryKey root = RegistryKey.OpenBaseKey(s.Hive, RegistryView.Registry64).OpenSubKey(s.Key))
+                    {
+                        if (root == null) continue;
+                        foreach (string id in root.GetSubKeyNames())
+                        {
+                            using (RegistryKey k = root.OpenSubKey(id))
+                            {
+                                if (k == null) continue;
+                                string name = k.GetValue("DisplayName") as string, un = k.GetValue("UninstallString") as string;
+                                if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(un)) continue;
+                                if (Convert.ToInt32(k.GetValue("SystemComponent", 0)) == 1 || k.GetValue("ParentKeyName") != null) continue;
+                                string rt = k.GetValue("ReleaseType") as string ?? "";
+                                if (rt == "Update" || rt == "Hotfix" || rt == "Security Update") continue;
+                                string d = k.GetValue("InstallDate") as string ?? "";
+                                if (Regex.IsMatch(d, @"^\d{8}$")) d = d.Substring(0, 4) + "-" + d.Substring(4, 2) + "-" + d.Substring(6, 2); else d = "";
+                                int size = 0; try { size = (int)(Convert.ToDouble(k.GetValue("EstimatedSize", 0)) / 1024); } catch { }
+                                ProgramInfo p = new ProgramInfo { Name = name, Publisher = k.GetValue("Publisher") as string ?? "", Installed = d, SizeMB = size,
+                                    Version = k.GetValue("DisplayVersion") as string ?? "", Type = "Program", Uninstall = un, Id = id,
+                                    Note = Keep.IsMatch(name) ? "Keep - needed by Windows or other programs" : "" };
+                                if (!res.ContainsKey(name + "|P")) res[name + "|P"] = p;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            foreach (StorePkg s in pkgs.Values)
+            {
+                if (s.Framework || s.SystemApp) continue;
+                ProgramInfo p = new ProgramInfo { Name = s.Display, Publisher = s.Publisher ?? "", Installed = s.Installed == DateTime.MinValue ? "" : s.Installed.ToString("yyyy-MM-dd"),
+                    Type = "Store app", Id = s.FullName, Note = KeepStore.IsMatch(s.Display) ? "Part of Windows - better to keep" : "" };
+                if (!res.ContainsKey(p.Name + "|S")) res[p.Name + "|S"] = p;
+            }
+            return res.Values.ToList();
+        }
+
+        public static void Uninstall(ProgramInfo p)
+        {
+            if (p.Type == "Store app") { Process.Start("ms-settings:appsfeatures"); return; }
+            Match m = Regex.Match(p.Uninstall, @"(\{[0-9A-Fa-f\-]+\})");
+            if (p.Uninstall.IndexOf("msiexec", StringComparison.OrdinalIgnoreCase) >= 0 && m.Success) { Process.Start("msiexec.exe", "/X" + m.Groups[1].Value); return; }
+            string[] x = Startup.SplitCommand(p.Uninstall);
+            Process.Start(new ProcessStartInfo(x[0], x[1]) { UseShellExecute = true });
+        }
+    }
+
+    // ================================================================ network test
+    class NetResult { public DateTime Time; public double? Down, Up; public int? Ping, Dns, Site; public string Servers = "", Link = ""; }
+
+    static class NetTest
+    {
+        static string Curl { get { return Path.Combine(Environment.SystemDirectory, "curl.exe"); } }
+
+        static string Run(string args, int timeoutMs)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(Curl, args) { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
+            using (Process p = Process.Start(psi))
+            {
+                string o = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(timeoutMs);
+                return o.Trim();
+            }
+        }
+        static double? Mbps(string output)
+        {
+            string[] x = output.Split(' ');
+            double size, t;
+            if (x.Length >= 2 && double.TryParse(x[0], NumberStyles.Float, App.Inv, out size) && double.TryParse(x[1], NumberStyles.Float, App.Inv, out t) && t > 0)
+                return Math.Round(size * 8 / 1e6 / t, 1);
+            return null;
+        }
+
+        public static NetResult RunAll()
+        {
+            NetResult r = new NetResult { Time = DateTime.Now };
+            try
+            {
+                NetworkInterface a = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n => n.OperationalStatus == OperationalStatus.Up &&
+                    (n.NetworkInterfaceType == NetworkInterfaceType.Ethernet || n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) && n.Speed > 0);
+                if (a != null) r.Link = a.Name + " (" + (a.Speed >= 1000000000 ? (a.Speed / 1000000000) + " Gbps" : (a.Speed / 1000000) + " Mbps") + ")";
+            }
+            catch { }
+            try
+            {
+                List<long> pings = new List<long>();
+                using (Ping ping = new Ping()) { for (int i = 0; i < 4; i++) { PingReply pr = ping.Send("1.1.1.1", 2000); if (pr.Status == IPStatus.Success) pings.Add(pr.RoundtripTime); } }
+                if (pings.Count > 0) r.Ping = (int)pings.Average();
+            }
+            catch { }
+            List<double> dns = new List<double>();
+            foreach (string h in new[] { "www.wikipedia.org", "www.youtube.com", "www.amazon.com" })
+            {
+                Stopwatch sw = Stopwatch.StartNew(); try { Dns.GetHostAddresses(h); dns.Add(sw.Elapsed.TotalMilliseconds); } catch { }
+            }
+            if (dns.Count > 0) r.Dns = (int)dns.Average();
+            List<string> servers = new List<string>(); double best = -1;
+            foreach (string[] srv in new[] { new[] { "Cloudflare", "https://speed.cloudflare.com/__down?bytes=50000000" }, new[] { "Hetzner", "https://ash-speed.hetzner.com/100MB.bin" } })
+            {
+                try { double? s = Mbps(Run("-s -o NUL --max-time 15 -w \"%{size_download} %{time_total}\" \"" + srv[1] + "\"", 30000)); if (s.HasValue) { servers.Add(srv[0] + " " + s.Value.ToString(App.Inv)); best = Math.Max(best, s.Value); } } catch { }
+            }
+            if (best >= 0) r.Down = best;
+            r.Servers = string.Join("; ", servers);
+            string tmp = Path.GetTempFileName();
+            try
+            {
+                File.WriteAllBytes(tmp, new byte[4000000]);
+                r.Up = Mbps(Run("-s -o NUL --max-time 15 -X POST --data-binary \"@" + tmp + "\" -w \"%{size_upload} %{time_total}\" https://speed.cloudflare.com/__up", 30000));
+            }
+            catch { }
+            finally { try { File.Delete(tmp); } catch { } }
+            List<double> sites = new List<double>();
+            foreach (string u in new[] { "https://www.google.com", "https://www.youtube.com", "https://www.wikipedia.org" })
+            {
+                try { double t; if (double.TryParse(Run("-s -o NUL --max-time 15 -w \"%{time_starttransfer}\" " + u, 20000), NumberStyles.Float, App.Inv, out t) && t > 0) sites.Add(t * 1000); } catch { }
+            }
+            if (sites.Count > 0) r.Site = (int)sites.Average();
+            return r;
+        }
+
+        static string N(double? v) { return v.HasValue ? v.Value.ToString(App.Inv) : ""; }
+        static string N(int? v) { return v.HasValue ? v.Value.ToString(App.Inv) : ""; }
+
+        public static void Save(NetResult r)
+        {
+            bool head = !File.Exists(App.NetCsv);
+            using (StreamWriter w = new StreamWriter(App.NetCsv, true, Encoding.UTF8))
+            {
+                if (head) w.WriteLine("Time,DownMbps,UpMbps,PingMs,DnsMs,SiteMs,Servers,Link");
+                w.WriteLine(string.Join(",", r.Time.ToString("s"), N(r.Down), N(r.Up), N(r.Ping), N(r.Dns), N(r.Site), r.Servers.Replace(",", " "), r.Link.Replace(",", " ")));
+            }
+        }
+
+        public static List<NetResult> Load()
+        {
+            List<NetResult> res = new List<NetResult>();
+            if (!File.Exists(App.NetCsv)) return res;
+            foreach (string line in File.ReadAllLines(App.NetCsv).Skip(1))
+            {
+                string[] c = line.Split(',');
+                if (c.Length < 8) continue;
+                NetResult r = new NetResult(); DateTime t; double d; int i;
+                if (!DateTime.TryParse(c[0], App.Inv, DateTimeStyles.None, out t)) continue;
+                r.Time = t;
+                if (double.TryParse(c[1], NumberStyles.Float, App.Inv, out d)) r.Down = d;
+                if (double.TryParse(c[2], NumberStyles.Float, App.Inv, out d)) r.Up = d;
+                if (int.TryParse(c[3], out i)) r.Ping = i;
+                if (int.TryParse(c[4], out i)) r.Dns = i;
+                if (int.TryParse(c[5], out i)) r.Site = i;
+                r.Servers = c[6]; r.Link = c[7];
+                res.Add(r);
+            }
+            return res;
+        }
+    }
+
+    // ================================================================ suggestions + report
+    class Tip { public string Level, Title, Detail; public Tip(string l, string t, string d) { Level = l; Title = t; Detail = d; } }
+
+    static class Advice
+    {
+        static int MbOf(Process[] procs, string name)
+        {
+            long s = 0;
+            foreach (Process p in procs) { try { if (p.ProcessName.Equals(name, StringComparison.OrdinalIgnoreCase)) s += p.PrivateMemorySize64; } catch { } }
+            return (int)(s / 1048576);
+        }
+
+        public static List<Tip> Get(Live live)
+        {
+            List<Tip> t = new List<Tip>();
+            Mem m = Mem.Get();
+            Process[] procs = Process.GetProcesses();
+            if (m.Pct >= 80)
+            {
+                string extra = m.TotalGB <= 8.5 ? " This PC has only " + m.TotalGB.ToString(App.Inv) + " GB of memory. On thin laptops like this one it is usually soldered and cannot be upgraded, so running fewer programs at once is the fix; choose 16 GB or more for your next computer." : "";
+                t.Add(new Tip("High", "Memory is " + m.Pct + "% full - the main reason programs open slowly", "Close programs you are not using (Running apps tab) and switch off startup apps you do not need (Startup apps tab)." + extra));
+            }
+            int claude = MbOf(procs, "claude") + MbOf(procs, "node");
+            if (claude >= 1500) t.Add(new Tip("High", "Claude and its add-ons are using about " + Math.Round(claude / 1024.0, 1).ToString(App.Inv) + " GB", "Quit Claude (right-click its icon near the clock > Quit) when you are not using it, and switch off add-ons (plugins) you do not use in Claude > Settings."));
+            int chrome = MbOf(procs, "chrome"), edge = MbOf(procs, "msedge");
+            if (chrome > 0 && edge > 0) t.Add(new Tip("Medium", "Two browsers are open (Chrome " + chrome + " MB, Edge " + edge + " MB)", "Use one browser. In Edge turn off Settings > System and performance > 'Startup boost' so it does not load by itself."));
+            if (chrome > 0) t.Add(new Tip("Tip", "Chrome: turn on Memory Saver", "Chrome menu > Settings > Performance > Memory Saver. Shopping and news sites with many ads use far more memory than plain pages, even with only a few tabs."));
+            int cop = MbOf(procs, "copilotapp");
+            if (cop >= 150) t.Add(new Tip("Medium", "Copilot is running in the background (" + cop + " MB)", "If you do not use it, close it on the Running apps tab, switch it off on the Startup apps tab, or uninstall it."));
+            try
+            {
+                double up = TimeSpan.FromMilliseconds(Environment.TickCount & int.MaxValue).TotalDays;
+                using (PerformanceCounter pc = new PerformanceCounter("System", "System Up Time")) { pc.NextValue(); up = pc.NextValue() / 86400.0; }
+                if (up >= 3) t.Add(new Tip("Medium", "Not restarted for " + Math.Floor(up) + " days", "Restart (Start > Power > Restart) every 2-3 days. Closing the lid is not a restart."));
+            }
+            catch { }
+            NetResult net = NetTest.Load().LastOrDefault();
+            if (net != null)
+            {
+                if (net.Down.HasValue && net.Down.Value < 25) t.Add(new Tip("High", "Internet download is slow: " + net.Down.Value.ToString(App.Inv) + " Mbps", "Restart the modem/router (off for 30 seconds). Plug the cable straight into the modem. Test again; if it stays slow, call your internet provider."));
+                if (net.Dns.HasValue && net.Dns.Value > 120) t.Add(new Tip("Medium", "Looking up website names is slow (" + net.Dns.Value + " ms)", "Cloudflare DNS (1.1.1.1 and 1.0.0.1) can make websites start opening sooner: Settings > Network & internet > Ethernet (or Wi-Fi) > DNS server assignment > Edit > Manual."));
+            }
+            else t.Add(new Tip("Tip", "Test your internet", "Use the Network tab to check download speed and how quickly websites answer."));
+            live.UpdateDisk();
+            if (live.DiskTotalGB > 0 && live.DiskFreeGB < live.DiskTotalGB * 0.15) t.Add(new Tip("High", "Disk almost full (" + live.DiskFreeGB + " GB free)", "Uninstall programs you do not use, then Settings > System > Storage > Cleanup recommendations."));
+            t.Add(new Tip("Tip", "Use \"Best performance\" when plugged in", "Settings > System > Power & battery > Power mode."));
+            t.Add(new Tip("Tip", "One antivirus only", "Keep just one antivirus (Norton on this PC). Do not add a second antivirus or a \"PC cleaner\" - they slow each other down."));
+            return t;
+        }
+
+        static string E(string s) { return WebUtility.HtmlEncode(s ?? ""); }
+
+        static string Chart(List<string[]> rows, int col, string color, string title)
+        {
+            if (rows.Count < 2) return "";
+            List<double> v = new List<double>();
+            foreach (string[] r in rows) { double d; v.Add(double.TryParse(r[col], NumberStyles.Float, App.Inv, out d) ? d : 0); }
+            int w = 760, h = 170, l = 40, b = 22, tp = 10, n = v.Count;
+            StringBuilder pts = new StringBuilder();
+            for (int i = 0; i < n; i++) pts.AppendFormat(App.Inv, "{0:F1},{1:F1} ", l + (w - l - 6) * (double)i / (n - 1), tp + (h - tp - b) * (1 - Math.Min(v[i], 100) / 100));
+            StringBuilder g = new StringBuilder();
+            foreach (double f in new[] { 0.0, 0.5, 1.0 })
+            {
+                string y = (tp + (h - tp - b) * (1 - f)).ToString("F1", App.Inv);
+                g.AppendFormat("<line x1='{0}' x2='{1}' y1='{2}' y2='{2}' class='grid'/><text x='{3}' y='{2}' dy='4' text-anchor='end' class='ax'>{4}%</text>", l, w - 6, y, l - 6, (int)(100 * f));
+            }
+            return "<div class='chart'><div class='ct'>" + title + " <span class='muted'>- average " + Math.Round(v.Average(), 1).ToString(App.Inv) + "% (while PC Care was open)</span></div><svg viewBox='0 0 " + w + " " + h + "'>" + g +
+                "<polyline fill='none' stroke='" + color + "' stroke-width='2' points='" + pts.ToString().Trim() + "'/><text x='" + l + "' y='" + (h - 4) + "' class='ax'>" + E(rows[0][0].Replace("T", " ")) + "</text><text x='" + (w - 6) + "' y='" + (h - 4) + "' text-anchor='end' class='ax'>" + E(rows[rows.Count - 1][0].Replace("T", " ")) + "</text></svg></div>";
+        }
+
+        static string Card(string label, string val, string sub, string cls) { return "<div class='card " + cls + "'><div class='cl'>" + label + "</div><div class='cv'>" + E(val) + "</div><div class='cs'>" + E(sub) + "</div></div>"; }
+
+        public static string Report(Live live)
+        {
+            DateTime now = DateTime.Now;
+            Mem m = Mem.Get(); live.UpdateDisk();
+            List<Tip> tips = Get(live);
+            Dictionary<string, StorePkg> pkgs = Store.Load();
+            List<StartupItem> st = Startup.List(pkgs);
+            List<AppInfo> apps = Apps.List().Take(12).ToList();
+            List<NetResult> nets = NetTest.Load();
+            NetResult last = nets.LastOrDefault();
+            List<string[]> hist = new List<string[]>();
+            if (File.Exists(App.HistoryCsv))
+                foreach (string line in File.ReadAllLines(App.HistoryCsv).Skip(1)) { string[] c = line.Split(','); DateTime t; if (c.Length >= 5 && DateTime.TryParse(c[0], App.Inv, DateTimeStyles.None, out t) && t >= now.AddDays(-7)) hist.Add(c); }
+            if (hist.Count > 500) { int step = (int)Math.Ceiling(hist.Count / 500.0); hist = hist.Where((x, i) => i % step == 0).ToList(); }
+
+            string model = "", cpu = "", os = "";
+            try { using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS")) { model = (k.GetValue("SystemManufacturer") + " " + k.GetValue("SystemProductName")).Trim(); } } catch { }
+            try { using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0")) { cpu = ((string)k.GetValue("ProcessorNameString")).Trim(); } } catch { }
+            try { using (RegistryKey k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion")) { os = (string)k.GetValue("ProductName"); if (Environment.OSVersion.Version.Build >= 22000) os = os.Replace("Windows 10", "Windows 11"); } } catch { }
+            double uptime = 0; try { using (PerformanceCounter pc = new PerformanceCounter("System", "System Up Time")) { pc.NextValue(); uptime = pc.NextValue() / 86400.0; } } catch { }
+
+            int score = 100;
+            if (m.Pct >= 85) score -= 30; else if (m.Pct >= 75) score -= 15;
+            if (last != null && last.Down.HasValue) { if (last.Down.Value < 10) score -= 25; else if (last.Down.Value < 25) score -= 10; }
+            if (uptime >= 7) score -= 10; else if (uptime >= 3) score -= 5;
+            int on = st.Count(s => s.Enabled);
+            if (on >= 10) score -= 10;
+            score = Math.Max(5, score);
+            string sc = score >= 75 ? "good" : score >= 50 ? "warn" : "bad", sw = score >= 75 ? "Good" : score >= 50 ? "Needs attention" : "Struggling";
+
+            StringBuilder h = new StringBuilder();
+            h.Append("<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>PC Care report - " + now.ToString("d MMM yyyy HH:mm", App.Inv) + "</title><style>");
+            h.Append(":root{--bg:#f6f7f9;--fg:#1d2330;--mut:#6b7385;--card:#fff;--line:#e3e6ec;--good:#1f8a4c;--warn:#b7791f;--bad:#c53030;--acc:#2563eb}");
+            h.Append("@media (prefers-color-scheme:dark){:root{--bg:#14171d;--fg:#e8ebf1;--mut:#9aa3b5;--card:#1d2129;--line:#2d3340;--good:#4ade80;--warn:#f6c453;--bad:#f87171;--acc:#60a5fa}}");
+            h.Append("*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 'Segoe UI',system-ui,sans-serif}main{max-width:880px;margin:0 auto;padding:28px 20px 60px}");
+            h.Append("h1{font-size:26px;margin:0}h2{font-size:18px;margin:32px 0 10px}.muted{color:var(--mut)}.sub{color:var(--mut);margin:4px 0 20px}");
+            h.Append(".score{display:flex;gap:18px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px}.big{font-size:44px;font-weight:700}");
+            h.Append(".good{color:var(--good)}.warn{color:var(--warn)}.bad{color:var(--bad)}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:12px}");
+            h.Append(".card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}.cl{color:var(--mut);font-size:13px}.cv{font-size:22px;font-weight:650}.card.good .cv{color:var(--good)}.card.warn .cv{color:var(--warn)}.card.bad .cv{color:var(--bad)}.cs{font-size:12px;color:var(--mut)}");
+            h.Append("table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);font-size:14px}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line)}th{color:var(--mut)}");
+            h.Append(".tip{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:8px;padding:10px 14px;margin:8px 0}.tip.high{border-left-color:var(--bad)}.tip.medium{border-left-color:var(--warn)}");
+            h.Append(".tip p{margin:4px 0 0;color:var(--mut)}.lvl{font-size:11px;text-transform:uppercase;color:var(--mut);margin-right:8px}.chart{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0}");
+            h.Append(".ct{font-weight:600}svg{width:100%;height:auto}.grid{stroke:var(--line)}.ax{fill:var(--mut);font-size:11px}</style></head><body><main>");
+            h.Append("<h1>PC Care report</h1><div class='sub'>" + E(model) + " &middot; " + E(cpu) + " &middot; " + m.TotalGB.ToString(App.Inv) + " GB memory &middot; " + E(os) + "<br>Snapshot " + now.ToString("dddd d MMMM yyyy, HH:mm", App.Inv) + "</div>");
+            h.Append("<div class='score'><div class='big " + sc + "'>" + score + "</div><div><b class='" + sc + "'>" + sw + "</b><br><span class='muted'>Health score out of 100 (memory, internet, restarts, startup apps).</span></div></div><div class='cards'>");
+            h.Append(Card("Memory in use", m.Pct + "%", m.UsedGB.ToString(App.Inv) + " of " + m.TotalGB.ToString(App.Inv) + " GB", m.Pct >= 85 ? "bad" : m.Pct >= 70 ? "warn" : "good"));
+            h.Append(Card("Processor", live.Cpu + "%", "now", "")); h.Append(Card("Graphics", live.Gpu + "%", "now", ""));
+            h.Append(Card("Disk free", live.DiskFreeGB + " GB", "of " + live.DiskTotalGB + " GB", ""));
+            h.Append(last != null && last.Down.HasValue ? Card("Internet", last.Down.Value.ToString(App.Inv) + " Mbps", "down, ping " + (last.Ping.HasValue ? last.Ping.Value + " ms" : "-"), last.Down.Value < 25 ? "bad" : "good") : Card("Internet", "-", "not tested", ""));
+            h.Append(Card("Since restart", uptime.ToString("F1", App.Inv) + " days", "restart every 2-3 days", uptime >= 3 ? "warn" : "good"));
+            h.Append(Card("Startup apps on", on + " of " + st.Count, "start with Windows", ""));
+            h.Append("</div><h2>Suggestions</h2>");
+            foreach (Tip t in tips) h.Append("<div class='tip " + t.Level.ToLower() + "'><span class='lvl'>" + t.Level + "</span><b>" + E(t.Title) + "</b><p>" + E(t.Detail) + "</p></div>");
+            string charts = Chart(hist, 2, "#e07b28", "Memory in use") + Chart(hist, 1, "#2563eb", "Processor (CPU)") + Chart(hist, 3, "#7c3aed", "Graphics (GPU)");
+            h.Append("<h2>Usage</h2>" + (charts == "" ? "<p class='muted'>Charts appear after PC Care has been open for a while.</p>" : charts));
+            h.Append("<h2>Biggest programs in memory now</h2><table><tr><th>Program</th><th>Description</th><th>Memory</th></tr>");
+            foreach (AppInfo a in apps) h.Append("<tr><td>" + E(a.Name) + "</td><td>" + E(a.Desc) + "</td><td>" + a.MB + " MB</td></tr>");
+            h.Append("</table><h2>Startup apps</h2><table><tr><th>App</th><th>Starts with Windows</th><th>Running now</th></tr>");
+            foreach (StartupItem s in st) h.Append("<tr><td>" + E(s.Name) + "</td><td>" + (s.Enabled ? "On" : "<span class='muted'>Off</span>") + "</td><td>" + (s.Running ? "Yes" : "") + "</td></tr>");
+            h.Append("</table><h2>Internet tests</h2><table><tr><th>When</th><th>Down Mbps</th><th>Up Mbps</th><th>Ping ms</th><th>Lookup ms</th><th>Website reply ms</th></tr>");
+            if (nets.Count == 0) h.Append("<tr><td colspan='6' class='muted'>No tests yet - use the Network tab.</td></tr>");
+            foreach (NetResult n in Enumerable.Reverse(nets).Take(10))
+                h.Append("<tr><td>" + n.Time.ToString("ddd d MMM HH:mm", App.Inv) + "</td><td>" + (n.Down.HasValue ? n.Down.Value.ToString(App.Inv) : "") + "</td><td>" + (n.Up.HasValue ? n.Up.Value.ToString(App.Inv) : "") + "</td><td>" + n.Ping + "</td><td>" + n.Dns + "</td><td>" + n.Site + "</td></tr>");
+            h.Append("</table></main></body></html>");
+            string file = Path.Combine(App.ReportDir, "PCCare-Report-" + now.ToString("yyyy-MM-dd_HHmm", App.Inv) + ".html");
+            File.WriteAllText(file, h.ToString(), Encoding.UTF8);
+            return file;
+        }
+    }
+
+    // ================================================================ uninstall (Windows "Installed apps" calls PCCare.exe /uninstall)
+    static class Uninstaller
+    {
+        public static int Run(string[] args)
+        {
+            if (!(args.Length > 2 && args[1] == "/stage2"))
+            {
+                if (MessageBox.Show("Remove PC Care from this computer?\n\nYour saved reports in " + App.DataDir + " are kept.", "Uninstall PC Care", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return 1;
+                string tmp = Path.Combine(Path.GetTempPath(), "PCCare-uninstall.exe");
+                File.Copy(Application.ExecutablePath, tmp, true);
+                Process.Start(tmp, "/uninstall /stage2 \"" + Path.GetDirectoryName(Application.ExecutablePath) + "\"");
+                return 0;
+            }
+            string dir = args[2];
+            Thread.Sleep(1500);
+            foreach (Process p in Process.GetProcessesByName("PCCare")) { try { p.CloseMainWindow(); if (!p.WaitForExit(5000)) p.Kill(); } catch { } }
+            InstallInfo.RemoveShortcuts();
+            try { Registry.CurrentUser.DeleteSubKeyTree(InstallInfo.UninstKey, false); } catch { }
+            try { using (RegistryKey k = Registry.CurrentUser.OpenSubKey(Settings.RunKey, true)) { if (k != null) k.DeleteValue("PC Care", false); } } catch { }
+            if (dir.TrimEnd('\\').EndsWith("PC Care", StringComparison.OrdinalIgnoreCase))
+            {
+                for (int i = 0; i < 10; i++) { try { if (Directory.Exists(dir)) Directory.Delete(dir, true); break; } catch { Thread.Sleep(500); } }
+            }
+            MessageBox.Show("PC Care has been removed.", "PC Care");
+            return 0;
+        }
+    }
+
+    // ================================================================ settings + automatic clean-up
+    class Settings
+    {
+        public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        public bool AutoFree = true, AutoClose = false, StartWithWindows = false, KeepRunning = true;
+        public int RamThreshold = 85, IdleMinutes = 30;
+        public List<string> AutoCloseApps = new List<string>();
+        static string FilePath { get { return Path.Combine(App.DataDir, "settings.ini"); } }
+
+        public static Settings Load()
+        {
+            Settings s = new Settings();
+            try
+            {
+                if (!File.Exists(FilePath)) return s;
+                foreach (string line in File.ReadAllLines(FilePath))
+                {
+                    int i = line.IndexOf('='); if (i <= 0) continue;
+                    string k = line.Substring(0, i).Trim(), v = line.Substring(i + 1).Trim(); int n;
+                    switch (k)
+                    {
+                        case "AutoFree": s.AutoFree = v == "1"; break;
+                        case "AutoClose": s.AutoClose = v == "1"; break;
+                        case "StartWithWindows": s.StartWithWindows = v == "1"; break;
+                        case "KeepRunning": s.KeepRunning = v == "1"; break;
+                        case "RamThreshold": if (int.TryParse(v, out n)) s.RamThreshold = Math.Max(50, Math.Min(98, n)); break;
+                        case "IdleMinutes": if (int.TryParse(v, out n)) s.IdleMinutes = Math.Max(5, Math.Min(480, n)); break;
+                        case "AutoCloseApps": s.AutoCloseApps = v.Split(',').Select(x => x.Trim()).Where(x => x != "").Distinct(StringComparer.OrdinalIgnoreCase).ToList(); break;
+                    }
+                }
+            }
+            catch { }
+            return s;
+        }
+
+        public void Save()
+        {
+            Directory.CreateDirectory(App.DataDir);
+            File.WriteAllLines(FilePath, new[] {
+                "AutoFree=" + (AutoFree ? 1 : 0), "RamThreshold=" + RamThreshold, "AutoClose=" + (AutoClose ? 1 : 0), "IdleMinutes=" + IdleMinutes,
+                "AutoCloseApps=" + string.Join(",", AutoCloseApps), "StartWithWindows=" + (StartWithWindows ? 1 : 0), "KeepRunning=" + (KeepRunning ? 1 : 0) });
+        }
+
+        // Start with Windows = a normal "Run" entry for this user, starting quietly near the clock
+        public void ApplyStartup()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (StartWithWindows) k.SetValue("PC Care", "\"" + Application.ExecutablePath + "\" --minimized");
+                    else k.DeleteValue("PC Care", false);
+                }
+            }
+            catch { }
+        }
+    }
+
+    class FreeResult { public int FreedMB; public string Closed = ""; }
+
+    static class Cleaner
+    {
+        static string LogPath { get { return Path.Combine(App.DataDir, "autofree.csv"); } }
+
+        // Closes the given apps politely, then asks every program of this user to hand back memory it is not using.
+        public static FreeResult FreeMemory(string reason, IEnumerable<string> closeApps)
+        {
+            int before = Mem.Get().FreeMB;
+            List<string> closed = new List<string>();
+            foreach (string a in closeApps ?? new string[0]) { if (Apps.Running(a) && Apps.Close(a, false) > 0) closed.Add(a); }
+            if (closed.Count > 0) Thread.Sleep(2500);
+            int sid = Process.GetCurrentProcess().SessionId;
+            foreach (Process p in Process.GetProcesses()) { try { if (p.SessionId == sid) Native.EmptyWorkingSet(p.Handle); } catch { } }
+            Thread.Sleep(1200);
+            FreeResult r = new FreeResult { FreedMB = Mem.Get().FreeMB - before, Closed = string.Join(" ", closed) };
+            try
+            {
+                bool head = !File.Exists(LogPath);
+                using (StreamWriter w = new StreamWriter(LogPath, true, Encoding.UTF8))
+                {
+                    if (head) w.WriteLine("Time,Reason,FreedMB,Closed");
+                    w.WriteLine(DateTime.Now.ToString("s") + "," + reason.Replace(",", " ") + "," + r.FreedMB + "," + r.Closed);
+                }
+            }
+            catch { }
+            return r;
+        }
+    }
+
+    // ================================================================ window
+    class MainForm : Form
+    {
+        public bool RestartAsAdmin;
+        readonly Settings set = Settings.Load();
+        readonly EventWaitHandle showEvent;
+        bool startHidden, reallyExit, hideTipShown;
+        NotifyIcon tray;
+        Label lblAuto;
+        CheckBox chkAutoFree, chkAutoClose, chkStartWin, chkKeep;
+        NumericUpDown numRam, numIdle;
+        ListBox lbAuto;
+        TabPage tSet;
+        readonly Dictionary<string, int> unused = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        DateTime lastAutoFree = DateTime.MinValue;
+        readonly Live live = new Live();
+        readonly float S;
+        readonly string startTab;
+        TabControl tabs;
+        TabPage tDash, tStart, tRun, tUn, tNet, tRep;
+        Label lblStatus, lblNet, lblDisk, lblTop, lblNetRes;
+        readonly Dictionary<string, ProgressBar> bars = new Dictionary<string, ProgressBar>();
+        readonly Dictionary<string, Label> vals = new Dictionary<string, Label>();
+        ListView lvStart, lvRun, lvUn, lvNet;
+        TextBox txtSearch; RichTextBox txtTips; Button btnNet;
+        List<ProgramInfo> programs = new List<ProgramInfo>();
+        string unSort = "Name"; bool unDesc;
+        bool loadedStart, loadedUn;
+        BackgroundWorker netWorker;
+        int tick; double accN, accCpu, accRam, accGpu, accDisk;
+        System.Windows.Forms.Timer timer;
+        static readonly Color Red = Color.FromArgb(197, 48, 48), Amber = Color.FromArgb(183, 121, 31), Green = Color.FromArgb(31, 138, 76), Grey = Color.FromArgb(120, 124, 134);
+        readonly Font bold, big;
+
+        public MainForm(string tab, bool minimized, EventWaitHandle show)
+        {
+            startTab = tab; startHidden = minimized; showEvent = show;
+            using (Graphics g = CreateGraphics()) S = g.DpiX / 96f;
+            Text = "PC Care" + (App.IsAdmin ? "  (administrator)" : "");
+            Font = new Font("Segoe UI", 10f);
+            bold = new Font("Segoe UI", 10f, FontStyle.Bold); big = new Font("Segoe UI", 13f, FontStyle.Bold);
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            Size = new Size(Math.Min((int)(980 * S), wa.Width - 10), Math.Min((int)(700 * S), wa.Height - 10));
+            MinimumSize = new Size((int)(700 * S), (int)(480 * S));
+            StartPosition = FormStartPosition.CenterScreen;
+
+            tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point((int)(14 * S), (int)(5 * S)) };
+            Controls.Add(tabs);
+            BuildDashboard(); BuildStartup(); BuildRunning(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
+            tabs.SelectedIndexChanged += OnTabChanged;
+            BuildTray();
+            set.ApplyStartup();
+
+            live.Update(); live.UpdateGpu(); live.UpdateDisk();
+            timer = new System.Windows.Forms.Timer { Interval = 2000 };
+            timer.Tick += OnTick; timer.Start();
+            Shown += delegate { if (startTab == "startup") tabs.SelectedTab = tStart; OnTick(null, EventArgs.Empty); };
+            FormClosing += OnFormClosing;
+        }
+
+        // start hidden near the clock when Windows starts PC Care
+        protected override void SetVisibleCore(bool value)
+        {
+            if (startHidden) { startHidden = false; if (!IsHandleCreated) CreateHandle(); value = false; }
+            base.SetVisibleCore(value);
+        }
+
+        void BuildTray()
+        {
+            tray = new NotifyIcon { Icon = Icon, Text = "PC Care", Visible = true };
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Items.Add("Open PC Care", null, delegate { ShowWindow(); });
+            menu.Items.Add("Free memory now", null, delegate { FreeNow(); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Exit PC Care", null, delegate { ExitApp(); });
+            tray.ContextMenuStrip = menu;
+            tray.MouseDoubleClick += delegate { ShowWindow(); };
+        }
+        void ShowWindow() { Show(); WindowState = FormWindowState.Normal; TopMost = true; Activate(); TopMost = false; }
+        void ExitApp() { reallyExit = true; Close(); }
+        void OnFormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (!reallyExit && set.KeepRunning && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true; Hide();
+                if (!hideTipShown) { tray.ShowBalloonTip(5000, "PC Care is still working", "It keeps your memory tidy in the background. Double-click the icon near the clock to open it, or right-click it > Exit.", ToolTipIcon.Info); hideTipShown = true; }
+                return;
+            }
+            timer.Stop(); tray.Visible = false; tray.Dispose();
+        }
+
+        void FreeNow()
+        {
+            Cursor = Cursors.WaitCursor;
+            FreeResult r = Cleaner.FreeMemory("Free memory now button", null);
+            Cursor = Cursors.Default;
+            ReportFree(r, "Free memory now");
+            tray.ShowBalloonTip(3000, "PC Care", lblAuto.Text, ToolTipIcon.Info);
+        }
+        void ReportFree(FreeResult r, string prefix)
+        {
+            lblAuto.Text = prefix + " " + DateTime.Now.ToString("HH:mm") + ": freed " + Math.Max(0, r.FreedMB) + " MB" + (r.Closed != "" ? ", closed " + r.Closed : "");
+        }
+
+        void AutoGuard()
+        {
+            List<string> running = set.AutoCloseApps.Where(Apps.Running).ToList();
+            foreach (string a in running) if (!unused.ContainsKey(a)) unused[a] = 0;
+            foreach (string k in unused.Keys.ToList()) if (!running.Contains(k, StringComparer.OrdinalIgnoreCase)) unused.Remove(k);
+            List<string> toClose = new List<string>();
+            if (set.AutoClose) { string fg = Native.ForegroundApp(); toClose = running.Where(a => !a.Equals(fg, StringComparison.OrdinalIgnoreCase) && unused[a] >= set.IdleMinutes * 60).ToList(); }
+            bool needFree = set.AutoFree && live.Ram >= set.RamThreshold && (DateTime.Now - lastAutoFree).TotalMinutes >= 10;
+            if (!needFree && toClose.Count == 0) return;
+            FreeResult r = Cleaner.FreeMemory(needFree ? "Automatic: memory was " + live.Ram + "%" : "Automatic: unused apps", toClose);
+            if (needFree) lastAutoFree = DateTime.Now;
+            foreach (string a in toClose) unused.Remove(a);
+            ReportFree(r, "Last automatic clean-up");
+            if (r.FreedMB >= 200 || r.Closed != "") tray.ShowBalloonTip(4000, "PC Care", lblAuto.Text, ToolTipIcon.Info);
+        }
+
+        // ---------- Settings
+        void BuildSettings()
+        {
+            tSet = NewTab("Settings");
+            TableLayoutPanel t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, AutoScroll = true, Padding = new Padding((int)(10 * S)) };
+            t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            Func<string, Label> lab = s => new Label { Text = s, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, (int)(8 * S), 0, 0) };
+            Label h = new Label { Text = "Automatic clean-up (works whenever PC Care is running - it can keep running quietly near the clock)", Font = bold, AutoSize = true, Margin = new Padding(0, 0, 0, (int)(10 * S)) };
+            t.Controls.Add(h, 0, 0); t.SetColumnSpan(h, 3);
+            chkAutoFree = new CheckBox { Text = "Free memory automatically when memory use goes above", Checked = set.AutoFree, AutoSize = true, Anchor = AnchorStyles.Left };
+            numRam = new NumericUpDown { Minimum = 50, Maximum = 98, Value = set.RamThreshold, Width = (int)(70 * S) };
+            t.Controls.Add(chkAutoFree, 0, 1); t.Controls.Add(numRam, 1, 1); t.Controls.Add(lab("%  (checked every minute)"), 2, 1);
+            chkAutoClose = new CheckBox { Text = "Close the apps in my list below after I have not used them for", Checked = set.AutoClose, AutoSize = true, Anchor = AnchorStyles.Left };
+            numIdle = new NumericUpDown { Minimum = 5, Maximum = 480, Value = set.IdleMinutes, Width = (int)(70 * S) };
+            t.Controls.Add(chkAutoClose, 0, 2); t.Controls.Add(numIdle, 1, 2); t.Controls.Add(lab("minutes"), 2, 2);
+            chkStartWin = new CheckBox { Text = "Start PC Care when Windows starts (quietly, near the clock)", Checked = set.StartWithWindows, AutoSize = true };
+            chkKeep = new CheckBox { Text = "When I close the window, keep PC Care running near the clock", Checked = set.KeepRunning, AutoSize = true };
+            t.Controls.Add(chkStartWin, 0, 3); t.SetColumnSpan(chkStartWin, 3);
+            t.Controls.Add(chkKeep, 0, 4); t.SetColumnSpan(chkKeep, 3);
+            Label h2 = new Label { Text = "My auto-close list (add apps from the Running apps tab):", Font = bold, AutoSize = true, Margin = new Padding(0, (int)(16 * S), 0, (int)(4 * S)) };
+            t.Controls.Add(h2, 0, 5); t.SetColumnSpan(h2, 3);
+            lbAuto = new ListBox { Width = (int)(340 * S), Height = (int)(150 * S) };
+            t.Controls.Add(lbAuto, 0, 6);
+            Label note = new Label { AutoSize = true, MaximumSize = new Size((int)(480 * S), 0), Margin = new Padding((int)(14 * S), 0, 0, 0),
+                Text = "Only apps you put in this list are ever closed automatically. Windows and security programs are never closed. An app with unsaved work asks you before it closes.\n\nTime counts only while you are using the computer, so nothing is closed while you are away." };
+            t.Controls.Add(note, 1, 6); t.SetColumnSpan(note, 2);
+            FlowLayoutPanel b = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, (int)(8 * S), 0, 0) };
+            b.Controls.Add(Btn("Remove selected", delegate { if (lbAuto.SelectedItem != null) { set.AutoCloseApps.Remove((string)lbAuto.SelectedItem); set.Save(); LoadAutoList(); } }));
+            Button save = Btn("Save settings", OnSaveSettings); save.Font = bold; b.Controls.Add(save);
+            t.Controls.Add(b, 0, 7); t.SetColumnSpan(b, 3);
+            tSet.Controls.Add(t);
+            LoadAutoList();
+        }
+        void LoadAutoList() { lbAuto.Items.Clear(); foreach (string a in set.AutoCloseApps) lbAuto.Items.Add(a); }
+        void OnSaveSettings(object sender, EventArgs e)
+        {
+            set.AutoFree = chkAutoFree.Checked; set.RamThreshold = (int)numRam.Value;
+            set.AutoClose = chkAutoClose.Checked; set.IdleMinutes = (int)numIdle.Value;
+            set.StartWithWindows = chkStartWin.Checked; set.KeepRunning = chkKeep.Checked;
+            try { set.Save(); set.ApplyStartup(); MessageBox.Show("Settings saved.", "PC Care"); }
+            catch (Exception ex) { MessageBox.Show("Could not save settings: " + ex.Message, "PC Care"); }
+        }
+        void AddSelectedToAutoClose()
+        {
+            List<string> names = lvRun.SelectedItems.Cast<ListViewItem>().Select(i => i.Text).ToList(); if (names.Count == 0) return;
+            foreach (string n in names) if (!set.AutoCloseApps.Contains(n, StringComparer.OrdinalIgnoreCase)) set.AutoCloseApps.Add(n);
+            set.Save(); LoadAutoList();
+            MessageBox.Show("Added to your auto-close list: " + string.Join(", ", names) + "\n\nMake sure 'Close the apps in my list' is ticked on the Settings tab.", "PC Care");
+        }
+
+        // ---------- small helpers
+        TabPage NewTab(string t) { TabPage p = new TabPage(t) { Padding = new Padding((int)(6 * S)) }; tabs.TabPages.Add(p); return p; }
+        Button Btn(string text, EventHandler h) { Button b = new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding((int)(8 * S), (int)(3 * S), (int)(8 * S), (int)(3 * S)), Margin = new Padding((int)(4 * S)) }; b.Click += h; return b; }
+        FlowLayoutPanel BottomBar(params Control[] cs) { FlowLayoutPanel f = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding((int)(2 * S)) }; f.Controls.AddRange(cs); return f; }
+        Label Info(string t) { return new Label { Text = t, Dock = DockStyle.Top, Height = (int)(50 * S), Padding = new Padding((int)(4 * S), (int)(6 * S), (int)(4 * S), 0) }; }
+        ListView NewList(params object[] cols)
+        {
+            ListView lv = new ListView { View = View.Details, FullRowSelect = true, MultiSelect = true, HideSelection = false, Dock = DockStyle.Fill };
+            for (int i = 0; i < cols.Length; i += 2) lv.Columns.Add((string)cols[i], (int)((int)cols[i + 1] * S));
+            return lv;
+        }
+        void Layout3(TabPage page, Control fill, params Control[] others) { page.Controls.Add(fill); foreach (Control c in others) page.Controls.Add(c); fill.BringToFront(); }
+        void Busy(Action a)
+        {
+            Cursor = Cursors.WaitCursor;
+            try { a(); } catch (Exception ex) { MessageBox.Show(ex.Message, "PC Care"); } finally { Cursor = Cursors.Default; }
+        }
+        static bool Ask(string msg, MessageBoxIcon icon) { return MessageBox.Show(msg, "PC Care", MessageBoxButtons.YesNo, icon) == DialogResult.Yes; }
+
+        // ---------- Dashboard
+        void BuildDashboard()
+        {
+            tDash = NewTab("Dashboard");
+            TableLayoutPanel t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, AutoScroll = true, Padding = new Padding((int)(8 * S)) };
+            t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 180 * S));
+            t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 290 * S));
+            lblStatus = new Label { Text = "Checking your computer...", Font = big, AutoSize = true, Margin = new Padding(0, 0, 0, (int)(12 * S)) };
+            t.Controls.Add(lblStatus, 0, 0); t.SetColumnSpan(lblStatus, 3);
+            int row = 1;
+            foreach (string[] r in new[] { new[] { "Cpu", "Processor (CPU)" }, new[] { "Ram", "Memory (RAM)" }, new[] { "Gpu", "Graphics (GPU)" }, new[] { "Disk", "Disk activity" }, new[] { "Commit", "Memory + page file" } })
+            {
+                t.Controls.Add(new Label { Text = r[1], AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, (int)(8 * S), 0, (int)(8 * S)) }, 0, row);
+                ProgressBar pb = new ProgressBar { Dock = DockStyle.Fill, Height = (int)(22 * S), Margin = new Padding(0, (int)(6 * S), (int)(10 * S), (int)(6 * S)) };
+                Label v = new Label { AutoSize = true, Font = bold, Anchor = AnchorStyles.Left };
+                t.Controls.Add(pb, 1, row); t.Controls.Add(v, 2, row);
+                bars[r[0]] = pb; vals[r[0]] = v; row++;
+            }
+            lblNet = new Label { AutoSize = true, Font = bold, Anchor = AnchorStyles.Left };
+            lblDisk = new Label { AutoSize = true, Font = bold, Anchor = AnchorStyles.Left };
+            t.Controls.Add(new Label { Text = "Network now", AutoSize = true, Margin = new Padding(0, (int)(8 * S), 0, (int)(8 * S)) }, 0, row); t.Controls.Add(lblNet, 1, row++);
+            t.Controls.Add(new Label { Text = "Disk space", AutoSize = true, Margin = new Padding(0, (int)(8 * S), 0, (int)(8 * S)) }, 0, row); t.Controls.Add(lblDisk, 1, row++);
+            Label hdr = new Label { Text = "Biggest programs in memory right now:", Font = bold, AutoSize = true, Margin = new Padding(0, (int)(14 * S), 0, (int)(4 * S)) };
+            t.Controls.Add(hdr, 0, row); t.SetColumnSpan(hdr, 3); row++;
+            lblTop = new Label { AutoSize = true };
+            t.Controls.Add(lblTop, 0, row); t.SetColumnSpan(lblTop, 3); row++;
+            FlowLayoutPanel dashButtons = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, (int)(10 * S), 0, 0) };
+            Button free = Btn("Free memory now", delegate { FreeNow(); }); free.Font = bold;
+            dashButtons.Controls.Add(free); dashButtons.Controls.Add(Btn("Snapshot report", OnReport));
+            t.Controls.Add(dashButtons, 0, row); t.SetColumnSpan(dashButtons, 3); row++;
+            lblAuto = new Label { AutoSize = true, ForeColor = Grey };
+            t.Controls.Add(lblAuto, 0, row); t.SetColumnSpan(lblAuto, 3);
+            tDash.Controls.Add(t);
+        }
+
+        void UpdateDashboard(bool full)
+        {
+            SetBar("Cpu", live.Cpu, live.Cpu + "%");
+            SetBar("Ram", live.Ram, live.Ram + "%  (" + live.UsedGB.ToString(App.Inv) + " of " + live.TotalGB.ToString(App.Inv) + " GB)");
+            SetBar("Gpu", live.Gpu, live.Gpu + "%"); SetBar("Disk", live.Disk, live.Disk + "%"); SetBar("Commit", live.Commit, live.Commit + "%");
+            lblNet.Text = "Down " + live.DownKB + " KB/s     Up " + live.UpKB + " KB/s";
+            lblDisk.Text = live.DiskFreeGB + " GB free of " + live.DiskTotalGB + " GB";
+            if (live.Ram >= 90) { lblStatus.Text = "Memory is almost full (" + live.Ram + "%) - this makes programs slow. Close programs on the Running apps tab."; lblStatus.ForeColor = Red; }
+            else if (live.Ram >= 80) { lblStatus.Text = "Memory is high (" + live.Ram + "%). Close programs you are not using."; lblStatus.ForeColor = Amber; }
+            else if (live.Cpu >= 85) { lblStatus.Text = "The processor is very busy right now."; lblStatus.ForeColor = Amber; }
+            else { lblStatus.Text = "Your computer is running smoothly."; lblStatus.ForeColor = Green; }
+            lblStatus.MaximumSize = new Size(tDash.ClientSize.Width - (int)(30 * S), 0);
+            if (full)
+            {
+                live.UpdateDisk();
+                lblTop.Text = string.Join("\n", Apps.List().Take(6).Select(a => a.Name + (a.Desc != "" && a.Desc != a.Name ? "  (" + a.Desc + ")" : "") + "  -  " + a.MB + " MB"));
+            }
+        }
+        void SetBar(string key, int val, string text)
+        {
+            bars[key].Value = Math.Max(0, Math.Min(100, val)); vals[key].Text = text;
+            vals[key].ForeColor = val >= 85 ? Red : val >= 70 ? Amber : Green;
+        }
+
+        void OnTick(object sender, EventArgs e)
+        {
+            try
+            {
+                tick++;
+                live.Update(); if (tick % 2 == 0) live.UpdateGpu();
+                accN++; accCpu += live.Cpu; accRam += live.Ram; accGpu += live.Gpu; accDisk += live.Disk;
+                if (tick % 150 == 0 && accN > 0)
+                {
+                    bool head = !File.Exists(App.HistoryCsv);
+                    using (StreamWriter w = new StreamWriter(App.HistoryCsv, true, Encoding.UTF8))
+                    {
+                        if (head) w.WriteLine("Time,Cpu,Ram,Gpu,Disk");
+                        w.WriteLine(string.Format(App.Inv, "{0},{1:F1},{2:F1},{3:F1},{4:F1}", DateTime.Now.ToString("s"), accCpu / accN, accRam / accN, accGpu / accN, accDisk / accN));
+                    }
+                    accN = accCpu = accRam = accGpu = accDisk = 0;
+                }
+                if (showEvent != null && showEvent.WaitOne(0)) ShowWindow();
+                // unused time for auto-close apps counts only while you are using the computer
+                if (unused.Count > 0)
+                {
+                    string fg = Native.ForegroundApp(); bool active = Native.IdleSeconds() < 120;
+                    foreach (string k in unused.Keys.ToList()) { if (k.Equals(fg, StringComparison.OrdinalIgnoreCase)) unused[k] = 0; else if (active) unused[k] += 2; }
+                }
+                if (tick % 30 == 5) AutoGuard();
+                tray.Text = "PC Care - memory " + live.Ram + "%";
+                if (Visible && tabs.SelectedTab == tDash) UpdateDashboard(tick % 15 == 1);
+            }
+            catch { }
+        }
+
+        // ---------- Startup apps
+        void BuildStartup()
+        {
+            tStart = NewTab("Startup apps");
+            lvStart = NewList("Program", 240, "Starts with Windows", 140, "Running now", 100, "For", 140, "Command", 330);
+            string note = App.IsAdmin ? "" : " Rows marked \"needs admin\" can be changed after pressing \"Run as administrator\".";
+            List<Control> b = new List<Control> {
+                Btn("Turn ON at startup", delegate { SetStartupSelected(true); }), Btn("Turn OFF at startup", delegate { SetStartupSelected(false); }),
+                Btn("Start now", OnStartNow), Btn("Stop now", OnStopNow), Btn("Refresh", delegate { Busy(LoadStartup); }) };
+            if (!App.IsAdmin) b.Add(Btn("Run as administrator", delegate { RestartAsAdmin = true; ExitApp(); }));
+            Layout3(tStart, lvStart, Info("Choose which programs start by themselves when Windows starts. \"Start now\" and \"Stop now\" work right away, without restarting." + note), BottomBar(b.ToArray()));
+        }
+
+        void LoadStartup()
+        {
+            List<StartupItem> items = Startup.List(Store.Load());
+            lvStart.BeginUpdate(); lvStart.Items.Clear();
+            foreach (StartupItem s in items)
+            {
+                string forWho = s.Where;
+                if (s.Kind != "Store" && s.NeedsAdmin && !App.IsAdmin) forWho += " (needs admin)";
+                if (s.Locked) forWho += " (locked)";
+                ListViewItem it = new ListViewItem(new[] { s.Name, s.Enabled ? "ON" : "off", s.Running ? "Yes" : "", forWho, s.Command }) { Tag = s, ForeColor = s.Enabled ? SystemColors.WindowText : Grey };
+                lvStart.Items.Add(it);
+            }
+            lvStart.EndUpdate();
+            loadedStart = true;
+        }
+        List<StartupItem> SelectedStartup() { return lvStart.SelectedItems.Cast<ListViewItem>().Select(i => (StartupItem)i.Tag).ToList(); }
+
+        void SetStartupSelected(bool on)
+        {
+            List<StartupItem> sel = SelectedStartup(); if (sel.Count == 0) { MessageBox.Show("Select one or more programs in the list first.", "PC Care"); return; }
+            List<string> failed = new List<string>();
+            foreach (StartupItem s in sel)
+            {
+                try { Startup.Set(s, on); }
+                catch (Exception ex)
+                {
+                    bool denied = ex is UnauthorizedAccessException || ex is System.Security.SecurityException;
+                    failed.Add(s.Name + ": " + (denied ? "needs administrator - press \"Run as administrator\"" : ex.Message));
+                }
+            }
+            Busy(LoadStartup);
+            if (failed.Count > 0) MessageBox.Show("Could not change:\n\n" + string.Join("\n", failed), "PC Care");
+        }
+
+        void OnStartNow(object sender, EventArgs e)
+        {
+            foreach (StartupItem s in SelectedStartup()) { try { Startup.StartNow(s); } catch (Exception ex) { MessageBox.Show("Could not start " + s.Name + ": " + ex.Message, "PC Care"); } }
+            Thread.Sleep(2000); Busy(LoadStartup);
+        }
+
+        void OnStopNow(object sender, EventArgs e)
+        {
+            List<StartupItem> sel = SelectedStartup().Where(s => s.Running && !string.IsNullOrEmpty(s.Proc)).ToList();
+            if (sel.Count == 0) { MessageBox.Show("Select a program that is running now.", "PC Care"); return; }
+            List<StartupItem> prot = sel.Where(s => Apps.IsProtected(s.Proc)).ToList();
+            if (prot.Count > 0) MessageBox.Show("PC Care does not stop security or Windows programs: " + string.Join(", ", prot.Select(s => s.Name)), "PC Care");
+            sel = sel.Except(prot).ToList(); if (sel.Count == 0) return;
+            if (!Ask("Stop these now?\n\n" + string.Join("\n", sel.Select(s => s.Name)) + "\n\nThey start again at the next restart if they are ON.", MessageBoxIcon.Question)) return;
+            foreach (StartupItem s in sel) Apps.Close(s.Proc, false);
+            Thread.Sleep(3000);
+            List<StartupItem> still = sel.Where(s => Apps.Running(s.Proc)).ToList();
+            if (still.Count > 0 && Ask("Still running (they work in the background): " + string.Join(", ", still.Select(s => s.Name)) + "\n\nForce them to stop?", MessageBoxIcon.Question))
+            { foreach (StartupItem s in still) Apps.Close(s.Proc, true); Thread.Sleep(1000); }
+            Busy(LoadStartup);
+        }
+
+        // ---------- Running apps
+        void BuildRunning()
+        {
+            tRun = NewTab("Running apps");
+            lvRun = NewList("Program", 170, "Description", 250, "Window", 300, "Memory MB", 100, "Parts", 60);
+            Layout3(tRun, lvRun, Info("Programs open now, biggest first. \"Close\" asks the program to close normally, so it can ask you to save. Use \"Force close\" only if a program is stuck."),
+                BottomBar(Btn("Close", delegate { CloseSelected(false); }), Btn("Force close", delegate { CloseSelected(true); }), Btn("Refresh", delegate { Busy(LoadRunning); }),
+                    Btn("Add to auto-close list", delegate { AddSelectedToAutoClose(); })));
+        }
+
+        void LoadRunning()
+        {
+            lvRun.BeginUpdate(); lvRun.Items.Clear();
+            foreach (AppInfo a in Apps.List())
+            {
+                ListViewItem it = new ListViewItem(new[] { a.Name, a.Desc, a.Title, a.MB.ToString(), a.Count.ToString() });
+                if (a.MB >= 500) it.ForeColor = Red; else if (a.MB >= 200) it.ForeColor = Amber;
+                lvRun.Items.Add(it);
+            }
+            lvRun.EndUpdate();
+        }
+
+        void CloseSelected(bool force)
+        {
+            List<string> names = lvRun.SelectedItems.Cast<ListViewItem>().Select(i => i.Text).ToList(); if (names.Count == 0) return;
+            string msg = force ? "Force these to close?\n\n" + string.Join("\n", names) + "\n\nUnsaved work in them will be lost." : "Close these?\n\n" + string.Join("\n", names) + "\n\nIf something is unsaved, the program will ask you.";
+            if (!Ask(msg, force ? MessageBoxIcon.Warning : MessageBoxIcon.Question)) return;
+            int before = Mem.Get().FreeMB;
+            foreach (string n in names) Apps.Close(n, force);
+            Thread.Sleep(3000);
+            List<string> still = names.Where(Apps.Running).ToList();
+            string t = "Memory freed: about " + Math.Max(0, Mem.Get().FreeMB - before) + " MB.";
+            if (still.Count > 0 && !force) t += "\n\nStill open: " + string.Join(", ", still) + ". They may be asking you to save, or they run in the background - use \"Force close\" if needed.";
+            MessageBox.Show(t, "PC Care");
+            Busy(LoadRunning);
+        }
+
+        // ---------- Uninstall
+        void BuildUninstall()
+        {
+            tUn = NewTab("Uninstall");
+            lvUn = NewList("Program", 290, "Publisher", 170, "Size MB", 75, "Installed", 95, "Type", 85, "Note", 230);
+            lvUn.MultiSelect = false;
+            lvUn.ColumnClick += (s, e) =>
+            {
+                string prop = new[] { "Name", "Publisher", "SizeMB", "Installed", "Type", "Note" }[e.Column];
+                if (unSort == prop) unDesc = !unDesc; else { unSort = prop; unDesc = prop == "SizeMB" || prop == "Installed"; }
+                ShowPrograms();
+            };
+            FlowLayoutPanel top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding((int)(2 * S)) };
+            txtSearch = new TextBox { Width = (int)(260 * S), Margin = new Padding((int)(4 * S), (int)(6 * S), (int)(4 * S), (int)(4 * S)) };
+            txtSearch.TextChanged += delegate { ShowPrograms(); };
+            top.Controls.Add(new Label { Text = "Search:", AutoSize = true, Margin = new Padding((int)(4 * S), (int)(9 * S), 0, 0) });
+            top.Controls.Add(txtSearch);
+            top.Controls.Add(new Label { Text = "Only remove programs you recognise. Click a column title to sort (e.g. by size or date).", AutoSize = true, Margin = new Padding((int)(10 * S), (int)(9 * S), 0, 0) });
+            Layout3(tUn, lvUn, top, BottomBar(Btn("Uninstall selected", OnUninstall), Btn("Refresh", delegate { Busy(LoadPrograms); }),
+                Btn("Open Windows Installed apps", delegate { Process.Start("ms-settings:appsfeatures"); })));
+        }
+
+        void LoadPrograms() { programs = Programs.List(Store.Load()); ShowPrograms(); loadedUn = true; }
+
+        void ShowPrograms()
+        {
+            string q = txtSearch.Text.Trim();
+            IEnumerable<ProgramInfo> list = programs.Where(p => q == "" || p.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 || p.Publisher.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
+            Func<ProgramInfo, object> key;
+            switch (unSort) { case "Publisher": key = p => p.Publisher; break; case "SizeMB": key = p => p.SizeMB; break; case "Installed": key = p => p.Installed; break; case "Type": key = p => p.Type; break; case "Note": key = p => p.Note; break; default: key = p => p.Name; break; }
+            list = unDesc ? list.OrderByDescending(key) : list.OrderBy(key);
+            lvUn.BeginUpdate(); lvUn.Items.Clear();
+            foreach (ProgramInfo p in list)
+                lvUn.Items.Add(new ListViewItem(new[] { p.Name, p.Publisher, p.SizeMB > 0 ? p.SizeMB.ToString() : "", p.Installed, p.Type, p.Note }) { Tag = p, ForeColor = p.Note != "" ? Grey : SystemColors.WindowText });
+            lvUn.EndUpdate();
+        }
+
+        void OnUninstall(object sender, EventArgs e)
+        {
+            if (lvUn.SelectedItems.Count == 0) { MessageBox.Show("Select a program in the list first.", "PC Care"); return; }
+            ProgramInfo p = (ProgramInfo)lvUn.SelectedItems[0].Tag;
+            if (p.Type == "Store app")
+            {
+                MessageBox.Show("'" + p.Name + "' is a Microsoft Store app. Windows Settings will open: type its name in the search box, click the three dots next to it and choose Uninstall.", "PC Care");
+                Programs.Uninstall(p); return;
+            }
+            string warn = p.Note != "" ? "\n\nNOTE: " + p.Note + ". Are you sure?" : "";
+            if (!Ask("Uninstall '" + p.Name + "'?" + warn + "\n\nThe program's own uninstaller will open - follow its steps. Windows may ask for permission.", MessageBoxIcon.Warning)) return;
+            try { Programs.Uninstall(p); MessageBox.Show("When the uninstaller has finished, press Refresh.", "PC Care"); }
+            catch (Exception ex) { MessageBox.Show("Could not start the uninstaller: " + ex.Message + "\n\nTry \"Open Windows Installed apps\" instead.", "PC Care"); }
+        }
+
+        // ---------- Network
+        void BuildNetwork()
+        {
+            tNet = NewTab("Network");
+            lvNet = NewList("When", 160, "Down Mbps", 95, "Up Mbps", 85, "Ping ms", 75, "Lookup ms", 85, "Website ms", 95, "Servers", 230);
+            TableLayoutPanel top = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding((int)(4 * S)) };
+            top.Controls.Add(new Label { Text = "Tests download (two servers), upload, delay (ping), website name lookup and how fast real websites answer. Takes about a minute.", AutoSize = true });
+            btnNet = Btn("Run speed test", OnNetTest); btnNet.Font = big;
+            top.Controls.Add(btnNet);
+            lblNetRes = new Label { AutoSize = true, Font = big, Margin = new Padding(0, (int)(6 * S), 0, (int)(10 * S)) };
+            top.Controls.Add(lblNetRes);
+            Layout3(tNet, lvNet, top);
+            netWorker = new BackgroundWorker();
+            netWorker.DoWork += (s, e) => { e.Result = NetTest.RunAll(); };
+            netWorker.RunWorkerCompleted += OnNetDone;
+        }
+        void LoadNet()
+        {
+            lvNet.BeginUpdate(); lvNet.Items.Clear();
+            foreach (NetResult n in Enumerable.Reverse(NetTest.Load()).Take(30))
+                lvNet.Items.Add(new ListViewItem(new[] { n.Time.ToString("ddd d MMM HH:mm", App.Inv), n.Down.HasValue ? n.Down.Value.ToString(App.Inv) : "", n.Up.HasValue ? n.Up.Value.ToString(App.Inv) : "", n.Ping.ToString(), n.Dns.ToString(), n.Site.ToString(), n.Servers }));
+            lvNet.EndUpdate();
+        }
+        void OnNetTest(object sender, EventArgs e)
+        {
+            if (netWorker.IsBusy) return;
+            btnNet.Enabled = false; lblNetRes.Text = "Testing... about a minute. You can keep using the computer.";
+            netWorker.RunWorkerAsync();
+        }
+        void OnNetDone(object sender, RunWorkerCompletedEventArgs e)
+        {
+            btnNet.Enabled = true;
+            if (e.Error != null || e.Result == null) { lblNetRes.Text = "Test failed: " + (e.Error != null ? e.Error.Message : "no result"); return; }
+            NetResult r = (NetResult)e.Result;
+            try { NetTest.Save(r); } catch { }
+            string v = !r.Down.HasValue ? "Could not measure - is the internet connected?" : r.Down.Value < 10 ? "VERY SLOW - see Report & Tips." : r.Down.Value < 25 ? "Slow" : r.Down.Value < 100 ? "OK" : "Fast";
+            lblNetRes.Text = "Download " + (r.Down.HasValue ? r.Down.Value.ToString(App.Inv) : "-") + " Mbps    Upload " + (r.Up.HasValue ? r.Up.Value.ToString(App.Inv) : "-") + " Mbps\nPing " + r.Ping + " ms    Name lookup " + r.Dns + " ms    Websites answer in " + r.Site + " ms\n" + v;
+            LoadNet();
+        }
+
+        // ---------- Report & Tips
+        void BuildReport()
+        {
+            tRep = NewTab("Report & Tips");
+            txtTips = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = SystemColors.Window };
+            FlowLayoutPanel top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true };
+            top.Controls.Add(Btn("Create snapshot report", OnReport));
+            top.Controls.Add(Btn("Open reports folder", delegate { Process.Start("explorer.exe", "\"" + App.ReportDir + "\""); }));
+            top.Controls.Add(Btn("Refresh tips", delegate { Busy(LoadTips); }));
+            Layout3(tRep, txtTips, top);
+        }
+        void LoadTips()
+        {
+            txtTips.Clear();
+            foreach (Tip t in Advice.Get(live))
+            {
+                txtTips.SelectionFont = bold;
+                txtTips.SelectionColor = t.Level == "High" ? Red : t.Level == "Medium" ? Amber : Color.FromArgb(37, 99, 235);
+                txtTips.AppendText("[" + t.Level + "]  " + t.Title + "\n");
+                txtTips.SelectionFont = Font; txtTips.SelectionColor = SystemColors.WindowText;
+                txtTips.AppendText(t.Detail + "\n\n");
+            }
+        }
+        void OnReport(object sender, EventArgs e) { Busy(delegate { Process.Start(Advice.Report(live)); }); }
+
+        void OnTabChanged(object sender, EventArgs e)
+        {
+            TabPage t = tabs.SelectedTab;
+            if (t == tStart && !loadedStart) Busy(LoadStartup);
+            else if (t == tRun) Busy(LoadRunning);
+            else if (t == tUn && !loadedUn) { lvUn.Items.Clear(); lvUn.Items.Add("Loading the list of installed programs..."); lvUn.Refresh(); Busy(LoadPrograms); }
+            else if (t == tNet) LoadNet();
+            else if (t == tRep && txtTips.TextLength == 0) Busy(LoadTips);
+        }
+    }
+}

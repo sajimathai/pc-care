@@ -1,0 +1,65 @@
+# Builds PC Care on every push, and on a version tag (v1.2.0 ...) also signs it through
+# SignPath and publishes a GitHub release with the signed PC-Care.zip.
+# Signing switches on once the SignPath secrets/variables below are set in the repository:
+#   secret   SIGNPATH_API_TOKEN
+#   variable SIGNPATH_ORGANIZATION_ID
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: pwsh
+        run: ./build.ps1
+
+      - name: Upload unsigned build
+        id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: pc-care-unsigned
+          path: |
+            dist/PCCare.exe
+            dist/PCCare-Setup.exe
+          if-no-files-found: error
+
+      - name: Sign with SignPath
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: pc-care
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: default
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      - name: Package signed release
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          Copy-Item signed/PCCare.exe, signed/PCCare-Setup.exe dist/ -Force
+          Get-AuthenticodeSignature dist/PCCare.exe, dist/PCCare-Setup.exe | Format-Table Status, Path
+          if ((Get-AuthenticodeSignature dist/PCCare.exe).Status -ne 'Valid') { throw 'PCCare.exe is not validly signed' }
+          Remove-Item dist/PC-Care.zip -ErrorAction SilentlyContinue
+          Compress-Archive -Path dist/PCCare.exe, dist/PCCare-Setup.exe, 'dist/How to install.txt' -DestinationPath dist/PC-Care.zip
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/PC-Care.zip

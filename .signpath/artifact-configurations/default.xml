@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What SignPath signs inside the uploaded build artifact (the dist folder, zipped by GitHub). -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="PCCare.exe" product-name="PC Care" product-version="1.*">
+      <authenticode-sign />
+    </pe-file>
+    <pe-file path="PCCare-Setup.exe" product-name="PC Care" product-version="1.*">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>
