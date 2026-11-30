@@ -1,14 +1,14 @@
-# PC Care
+﻿# PC Care
 
 A small, free Windows tool that shows what is slowing your computer down and lets you fix it yourself, in plain language.
 
-- **Dashboard** – live processor, memory, graphics, disk and network use, and the programs using the most memory
-- **Startup apps** – switch programs on or off at Windows start (registry Run entries, Startup folders and Store app startup tasks), or start/stop them now
-- **Running apps** – close programs politely (they can ask you to save first), or force-close a stuck one
-- **Uninstall** – list installed programs and Store apps and open their own uninstaller, with a note on what to keep
-- **Network** – internet speed test (only when you press the button)
-- **Report & Tips** – an HTML health report and suggestions
-- **Settings** – optional automatic clean-up: free memory when it gets full, close apps *you* choose after they are unused, start with Windows (quietly near the clock)
+- **Dashboard** â€“ live processor, memory, graphics, disk and network use, and the programs using the most memory
+- **Startup apps** â€“ switch programs on or off at Windows start (registry Run entries, Startup folders and Store app startup tasks), or start/stop them now
+- **Running apps** â€“ close programs politely (they can ask you to save first), or force-close a stuck one
+- **Uninstall** â€“ list installed programs and Store apps and open their own uninstaller, with a note on what to keep
+- **Network** â€“ internet speed test (only when you press the button)
+- **Report & Tips** â€“ an HTML health report and suggestions
+- **Settings** â€“ optional automatic clean-up: free memory when it gets full, close apps *you* choose after they are unused, start with Windows (quietly near the clock)
 
 PC Care never closes Windows components or security software, and it changes nothing until you click a button or tick a setting.
 
@@ -52,4 +52,4 @@ Every release is built from this repository by GitHub Actions and signed only af
 
 ## Licence
 
-MIT – see [LICENSE](LICENSE).
+MIT â€“ see [LICENSE](LICENSE).

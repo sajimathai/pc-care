@@ -834,6 +834,132 @@ namespace PCCare
         }
     }
 
+    // ================================================================ memory health
+    // Looks for memory that needs attention: hardware errors, crashes, Windows "low memory" warnings,
+    // memory full for a long time, programs that keep growing (memory leaks) and page-file settings.
+    class MemFinding { public string Level, Title, Detail; public MemFinding(string l, string t, string d) { Level = l; Title = t; Detail = d; } }
+    class MemReport { public string Status = "Good", Summary = ""; public List<MemFinding> Findings = new List<MemFinding>(); }
+    class MemSample { public DateTime T; public int MB; }
+
+    static class MemoryHealth
+    {
+        static List<System.Diagnostics.Eventing.Reader.EventRecord> Events(string provider, int days, int max)
+        {
+            List<System.Diagnostics.Eventing.Reader.EventRecord> list = new List<System.Diagnostics.Eventing.Reader.EventRecord>();
+            try
+            {
+                string time = days > 0 ? " and TimeCreated[timediff(@SystemTime) <= " + ((long)days * 86400000L) + "]" : "";
+                var q = new System.Diagnostics.Eventing.Reader.EventLogQuery("System", System.Diagnostics.Eventing.Reader.PathType.LogName, "*[System[Provider[@Name='" + provider + "']" + time + "]]") { ReverseDirection = true };
+                using (var r = new System.Diagnostics.Eventing.Reader.EventLogReader(q))
+                {
+                    System.Diagnostics.Eventing.Reader.EventRecord e;
+                    while (list.Count < max && (e = r.ReadEvent()) != null) list.Add(e);
+                }
+            }
+            catch { }
+            return list;
+        }
+        static string Text(System.Diagnostics.Eventing.Reader.EventRecord e) { try { return e.FormatDescription() ?? ""; } catch { return ""; } }
+
+        public static MemReport Check(Live live, Dictionary<string, List<MemSample>> track)
+        {
+            MemReport rep = new MemReport();
+            List<MemFinding> f = rep.Findings;
+            Mem m = Mem.Get();
+
+            // hardware summary
+            try
+            {
+                int count = 0; long size = 0; int speed = 0; bool onBoard = true; long maxKB = 0;
+                using (var s = new System.Management.ManagementObjectSearcher("SELECT Capacity, ConfiguredClockSpeed, DeviceLocator FROM Win32_PhysicalMemory"))
+                    foreach (System.Management.ManagementBaseObject o in s.Get())
+                    {
+                        count++; size = Convert.ToInt64(o["Capacity"]);
+                        if (o["ConfiguredClockSpeed"] != null) speed = Convert.ToInt32(o["ConfiguredClockSpeed"]);
+                        if (!Regex.IsMatch(Convert.ToString(o["DeviceLocator"]) ?? "", "on ?board|solder", RegexOptions.IgnoreCase)) onBoard = false;
+                    }
+                using (var s = new System.Management.ManagementObjectSearcher("SELECT MaxCapacityEx FROM Win32_PhysicalMemoryArray"))
+                    foreach (System.Management.ManagementBaseObject o in s.Get()) { if (o["MaxCapacityEx"] != null) maxKB = Convert.ToInt64(o["MaxCapacityEx"]); }
+                int maxGB = (int)Math.Round(maxKB / 1048576.0);
+                rep.Summary = m.TotalGB.ToString(App.Inv) + " GB of memory" + (count > 0 ? " (" + count + " x " + Math.Round(size / 1073741824.0) + " GB" + (speed > 0 ? ", " + speed + " MT/s" : "") + ")" : "") +
+                    (count > 0 && onBoard ? " - soldered to the board, so it cannot be upgraded" : maxGB > m.TotalGB ? " - this computer can take up to " + maxGB + " GB" : "");
+            }
+            catch { rep.Summary = m.TotalGB.ToString(App.Inv) + " GB of memory"; }
+
+            // 1. hardware error reports
+            int whea = Events("Microsoft-Windows-WHEA-Logger", 30, 500).Count;
+            if (whea > 0) f.Add(new MemFinding("Problem", whea + " hardware error report(s) in the last 30 days", "Windows recorded hardware errors. Press \"Test memory chips\" to check the memory. If errors are found, the computer needs service."));
+            // 2. last Windows Memory Diagnostic result
+            var diag = Events("Microsoft-Windows-MemoryDiagnostics-Results", 0, 1);
+            if (diag.Count > 0 && diag[0].TimeCreated.HasValue)
+            {
+                string when = diag[0].TimeCreated.Value.ToString("d MMM yyyy", App.Inv);
+                if (Text(diag[0]).IndexOf("no errors", StringComparison.OrdinalIgnoreCase) >= 0) f.Add(new MemFinding("Good", "Memory chip test on " + when + ": no errors found", "The memory chips themselves are healthy."));
+                else f.Add(new MemFinding("Problem", "Memory chip test on " + when + " found errors", "The memory hardware has a fault. Back up your files and contact the computer maker for repair."));
+            }
+            else f.Add(new MemFinding("Tip", "The memory chips have never been tested", "If the computer freezes, restarts by itself or shows blue screens, press \"Test memory chips\". Windows restarts and checks the memory (about 15-20 minutes)."));
+            // 3. blue screens with memory-related stop codes
+            List<System.Diagnostics.Eventing.Reader.EventRecord> bsod = Events("Microsoft-Windows-WER-SystemErrorReporting", 30, 100);
+            int memBsod = bsod.Count(e => Regex.IsMatch(Text(e), "0x0000001a|0x00000050|0x0000004e|0x00000019|0x0000007e|0x000000c2|0x00000139", RegexOptions.IgnoreCase));
+            if (memBsod > 0) f.Add(new MemFinding("Problem", memBsod + " blue screen(s) with memory-related errors in the last 30 days", "Press \"Test memory chips\". Also update Windows and drivers; a faulty driver can cause the same errors."));
+            else if (bsod.Count > 0) f.Add(new MemFinding("Attention", bsod.Count + " blue screen(s) in the last 30 days", "Not memory-specific, but worth running \"Test memory chips\" and updating drivers."));
+            // 4. Windows ran low on memory
+            var low = Events("Microsoft-Windows-Resource-Exhaustion-Detector", 30, 200);
+            if (low.Count > 0)
+            {
+                Dictionary<string, double> users = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                foreach (var e in low)
+                    foreach (Match x in Regex.Matches(Text(e), @"([^\s(]+\.exe)\s*\(\d+\)\s*consumed\s*(\d+)\s*bytes"))
+                    {
+                        double b = double.Parse(x.Groups[2].Value, App.Inv); double old;
+                        if (!users.TryGetValue(x.Groups[1].Value, out old) || old < b) users[x.Groups[1].Value] = b;
+                    }
+                string top = string.Join(", ", users.OrderByDescending(u => u.Value).Take(3).Select(u => u.Key + " (" + (u.Value / 1073741824.0).ToString("F1", App.Inv) + " GB)"));
+                f.Add(new MemFinding("Attention", "Windows ran low on memory " + low.Count + " time(s) in the last 30 days",
+                    "At those moments programs can freeze or close by themselves." + (top != "" ? " Biggest users then: " + top + "." : "") + " Keep fewer programs and browser tabs open, or let PC Care free memory automatically (Settings tab)."));
+            }
+            // 5. memory use now and over the last day
+            int avg = -1;
+            try
+            {
+                if (File.Exists(App.HistoryCsv))
+                {
+                    List<double> v = new List<double>();
+                    foreach (string line in File.ReadAllLines(App.HistoryCsv).Skip(1))
+                    {
+                        string[] c = line.Split(','); DateTime t; double d;
+                        if (c.Length >= 3 && DateTime.TryParse(c[0], App.Inv, DateTimeStyles.None, out t) && t >= DateTime.Now.AddDays(-1) && double.TryParse(c[2], NumberStyles.Float, App.Inv, out d)) v.Add(d);
+                    }
+                    if (v.Count >= 3) avg = (int)v.Average();
+                }
+            }
+            catch { }
+            if (m.Pct >= 90 || avg >= 85) f.Add(new MemFinding("Attention", "Memory is " + (avg >= 0 ? "on average " + avg + "% full today" : m.Pct + "% full now"), "This is the main reason programs open slowly. Press \"Free memory now\", close programs you are not using, and switch on automatic clean-up on the Settings tab."));
+            else f.Add(new MemFinding("Good", "Memory use is fine right now (" + m.Pct + "%)", "Nothing to do."));
+            if (m.Commit >= 85) f.Add(new MemFinding("Attention", "Windows is close to its memory limit (" + m.Commit + "% of memory + page file)", "If it reaches 100%, programs can crash. Close programs, and make sure the page file is managed automatically (\"Virtual memory settings\")."));
+            // 6. page file
+            try
+            {
+                using (var s = new System.Management.ManagementObjectSearcher("SELECT AutomaticManagedPagefile FROM Win32_ComputerSystem"))
+                    foreach (System.Management.ManagementBaseObject o in s.Get())
+                        if (o["AutomaticManagedPagefile"] != null && !(bool)o["AutomaticManagedPagefile"])
+                            f.Add(new MemFinding("Attention", "The page file is set by hand", "Windows usually does better when it manages the page file itself: \"Virtual memory settings\" > Advanced > Change > tick \"Automatically manage paging file size\" (needs administrator)."));
+            }
+            catch { }
+            // 7. programs whose memory keeps growing (watched while PC Care runs)
+            foreach (var kv in track)
+            {
+                List<MemSample> l = kv.Value; if (l.Count < 6) continue;
+                int ups = 0; for (int i = 1; i < l.Count; i++) if (l[i].MB >= l[i - 1].MB) ups++;
+                MemSample a = l[0], z = l[l.Count - 1];
+                if (z.MB - a.MB >= 400 && ups >= 0.8 * (l.Count - 1) && Apps.Running(kv.Key))
+                    f.Add(new MemFinding("Attention", kv.Key + " keeps growing: " + a.MB + " MB to " + z.MB + " MB in " + (int)(z.T - a.T).TotalMinutes + " minutes", "This looks like a memory leak. Save your work, then close and reopen this program to get the memory back."));
+            }
+            rep.Status = f.Any(x => x.Level == "Problem") ? "Problem" : f.Any(x => x.Level == "Attention") ? "Attention" : "Good";
+            return rep;
+        }
+    }
+
     // ================================================================ settings + automatic clean-up
     class Settings
     {
@@ -974,7 +1100,7 @@ namespace PCCare
 
             tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point((int)(14 * S), (int)(5 * S)) };
             Controls.Add(tabs);
-            BuildDashboard(); BuildStartup(); BuildRunning(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
+            BuildDashboard(); BuildStartup(); BuildRunning(); BuildMemory(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
             tabs.SelectedIndexChanged += OnTabChanged;
             BuildTray();
             set.ApplyStartup();
@@ -1203,6 +1329,8 @@ namespace PCCare
                     foreach (string k in unused.Keys.ToList()) { if (k.Equals(fg, StringComparison.OrdinalIgnoreCase)) unused[k] = 0; else if (active) unused[k] += 2; }
                 }
                 if (tick % 30 == 5) AutoGuard();
+                if (tick % 150 == 20) AddMemSample();
+                if (tick % 900 == 45) MemWatch();
                 tray.Text = "PC Care - memory " + live.Ram + "%";
                 if (Visible && tabs.SelectedTab == tDash) UpdateDashboard(tick % 15 == 1);
             }
@@ -1313,6 +1441,68 @@ namespace PCCare
             if (still.Count > 0 && !force) t += "\n\nStill open: " + string.Join(", ", still) + ". They may be asking you to save, or they run in the background - use \"Force close\" if needed.";
             MessageBox.Show(t, "PC Care");
             Busy(LoadRunning);
+        }
+
+        // ---------- Memory health
+        TabPage tMem; Label lblMemStatus, lblMemSummary; RichTextBox txtMem;
+        readonly Dictionary<string, List<MemSample>> memTrack = new Dictionary<string, List<MemSample>>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> memWarned = new HashSet<string>();
+        void BuildMemory()
+        {
+            tMem = NewTab("Memory health");
+            lblMemStatus = new Label { Text = "Checking your memory...", Font = big, Dock = DockStyle.Top, Height = (int)(40 * S), Padding = new Padding((int)(6 * S), (int)(8 * S), 0, 0) };
+            lblMemSummary = new Label { Dock = DockStyle.Top, Height = (int)(32 * S), Padding = new Padding((int)(8 * S), (int)(4 * S), 0, 0) };
+            txtMem = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = SystemColors.Window };
+            FlowLayoutPanel bar = BottomBar(
+                Btn("Check now", delegate { Busy(LoadMemory); }),
+                Btn("Test memory chips (restart)", OnMemDiag),
+                Btn("Free memory now", delegate { FreeNow(); Busy(LoadMemory); }),
+                Btn("Virtual memory settings", delegate { try { Process.Start("SystemPropertiesPerformance.exe"); } catch { } }));
+            tMem.Controls.Add(txtMem); tMem.Controls.Add(lblMemSummary); tMem.Controls.Add(lblMemStatus); tMem.Controls.Add(bar);
+            txtMem.BringToFront();
+        }
+        void LoadMemory()
+        {
+            MemReport r = MemoryHealth.Check(live, memTrack);
+            lblMemStatus.Text = r.Status == "Problem" ? "Memory has a problem - see below" : r.Status == "Attention" ? "Memory needs attention" : "Memory is healthy";
+            lblMemStatus.ForeColor = r.Status == "Problem" ? Red : r.Status == "Attention" ? Amber : Green;
+            lblMemSummary.Text = r.Summary;
+            txtMem.Clear();
+            string[] order = { "Problem", "Attention", "Tip", "Good" };
+            foreach (MemFinding x in r.Findings.OrderBy(x => Array.IndexOf(order, x.Level)))
+            {
+                txtMem.SelectionFont = bold;
+                txtMem.SelectionColor = x.Level == "Problem" ? Red : x.Level == "Attention" ? Amber : x.Level == "Good" ? Green : Color.FromArgb(37, 99, 235);
+                txtMem.AppendText("[" + x.Level + "]  " + x.Title + "\n");
+                txtMem.SelectionFont = Font; txtMem.SelectionColor = SystemColors.WindowText;
+                txtMem.AppendText(x.Detail + "\n\n");
+            }
+            tMem.Text = r.Status == "Good" ? "Memory health" : "Memory health (!)";
+        }
+        void AddMemSample()
+        {
+            DateTime now = DateTime.Now;
+            foreach (AppInfo a in Apps.List().Take(15))
+            {
+                List<MemSample> l;
+                if (!memTrack.TryGetValue(a.Name, out l)) { l = new List<MemSample>(); memTrack[a.Name] = l; }
+                l.Add(new MemSample { T = now, MB = a.MB });
+                while (l.Count > 25) l.RemoveAt(0);
+            }
+        }
+        // quiet check every 30 minutes; a balloon near the clock only for new problems
+        void MemWatch()
+        {
+            MemReport r = MemoryHealth.Check(live, memTrack);
+            tMem.Text = r.Status == "Good" ? "Memory health" : "Memory health (!)";
+            List<MemFinding> fresh = r.Findings.Where(x => (x.Level == "Problem" || x.Level == "Attention") && memWarned.Add(Regex.Replace(x.Title, @"\d", ""))).ToList();
+            if (fresh.Count > 0)
+                tray.ShowBalloonTip(6000, "PC Care: memory needs attention", fresh[0].Title + (fresh.Count > 1 ? " (+" + (fresh.Count - 1) + " more)" : "") + ". Open PC Care > Memory health.", ToolTipIcon.Warning);
+        }
+        void OnMemDiag(object sender, EventArgs e)
+        {
+            if (MessageBox.Show("Windows Memory Diagnostic checks the memory chips for faults.\n\nIt will ask to restart the computer, then test for about 15-20 minutes before Windows starts again. The result appears here afterwards.\n\nSave your work first. Windows will ask for permission.", "PC Care", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+            try { Process.Start(new ProcessStartInfo("mdsched.exe") { UseShellExecute = true }); } catch { MessageBox.Show("Windows Memory Diagnostic was not started.", "PC Care"); }
         }
 
         // ---------- Uninstall
@@ -1438,6 +1628,7 @@ namespace PCCare
             TabPage t = tabs.SelectedTab;
             if (t == tStart && !loadedStart) Busy(LoadStartup);
             else if (t == tRun) Busy(LoadRunning);
+            else if (t == tMem) Busy(LoadMemory);
             else if (t == tUn && !loadedUn) { lvUn.Items.Clear(); lvUn.Items.Add("Loading the list of installed programs..."); lvUn.Refresh(); Busy(LoadPrograms); }
             else if (t == tNet) LoadNet();
             else if (t == tRep && txtTips.TextLength == 0) Busy(LoadTips);
