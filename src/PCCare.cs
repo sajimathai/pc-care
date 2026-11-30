@@ -909,7 +909,8 @@ namespace PCCare
         BackgroundWorker netWorker;
         int tick; double accN, accCpu, accRam, accGpu, accDisk;
         System.Windows.Forms.Timer timer;
-        static readonly Color Red = Color.FromArgb(197, 48, 48), Amber = Color.FromArgb(183, 121, 31), Green = Color.FromArgb(31, 138, 76), Grey = Color.FromArgb(120, 124, 134);
+        // same red / yellow / green as the Windows progress bars
+        static readonly Color Red = Color.FromArgb(196, 43, 28), Amber = Color.FromArgb(157, 93, 0), Green = Color.FromArgb(15, 123, 15), Grey = Color.FromArgb(120, 124, 134);
         readonly Font bold, big;
 
         public MainForm(string tab, bool minimized, EventWaitHandle show)
