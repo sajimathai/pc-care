@@ -3,6 +3,7 @@
 A small, free Windows tool that shows what is slowing your computer down and lets you fix it yourself, in plain language.
 
 - **Dashboard** â€“ live processor, memory, graphics, disk and network use, and the programs using the most memory
+- **My PC** – brand, model, product and serial number, PC name, Windows version, processor and speed, memory, graphics, screen, storage health, battery, network and BIOS, with a Copy all button
 - **Startup apps** â€“ switch programs on or off at Windows start (registry Run entries, Startup folders and Store app startup tasks), or start/stop them now
 - **Running apps** â€“ close programs politely (they can ask you to save first), or force-close a stuck one
 - **Uninstall** â€“ list installed programs and Store apps and open their own uninstaller, with a note on what to keep

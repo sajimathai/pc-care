@@ -834,6 +834,90 @@ namespace PCCare
         }
     }
 
+    // ================================================================ My PC: handy facts about this computer
+    static class SystemInfo
+    {
+        static IEnumerable<System.Management.ManagementBaseObject> Wmi(string query, string scope = null)
+        {
+            List<System.Management.ManagementBaseObject> list = new List<System.Management.ManagementBaseObject>();
+            try
+            {
+                using (var s = scope == null ? new System.Management.ManagementObjectSearcher(query) : new System.Management.ManagementObjectSearcher(scope, query))
+                    foreach (System.Management.ManagementBaseObject o in s.Get()) list.Add(o);
+            }
+            catch { }
+            return list;
+        }
+        static string S(System.Management.ManagementBaseObject o, string p) { try { return o == null || o[p] == null ? "" : Convert.ToString(o[p], App.Inv).Trim(); } catch { return ""; } }
+        static DateTime? D(System.Management.ManagementBaseObject o, string p) { try { string v = S(o, p); if (v == "") return null; return System.Management.ManagementDateTimeConverter.ToDateTime(v); } catch { return null; } }
+
+        public static List<string[]> Get(Live live)
+        {
+            List<string[]> rows = new List<string[]>();
+            Action<string, string> add = (k, v) => { if (!string.IsNullOrWhiteSpace(v)) rows.Add(new[] { k, v.Trim() }); };
+            var cs = Wmi("SELECT Manufacturer, Model, SystemSKUNumber FROM Win32_ComputerSystem").FirstOrDefault();
+            var bios = Wmi("SELECT SerialNumber, SMBIOSBIOSVersion, ReleaseDate FROM Win32_BIOS").FirstOrDefault();
+            var cpu = Wmi("SELECT Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed FROM Win32_Processor").FirstOrDefault();
+            var os = Wmi("SELECT Caption, BuildNumber, InstallDate, LastBootUpTime FROM Win32_OperatingSystem").FirstOrDefault();
+            add("Brand", S(cs, "Manufacturer"));
+            add("Model", S(cs, "Model"));
+            add("Product number", S(cs, "SystemSKUNumber"));
+            add("Serial number", S(bios, "SerialNumber"));
+            add("PC name", Environment.MachineName);
+            add("Signed-in user", Environment.UserName);
+            string disp = "", ubr = "";
+            try { using (RegistryKey k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion")) { disp = Convert.ToString(k.GetValue("DisplayVersion")); ubr = Convert.ToString(k.GetValue("UBR")); } } catch { }
+            DateTime? inst = D(os, "InstallDate");
+            add("Windows", Regex.Replace(S(os, "Caption"), "^Microsoft ", "") + ", version " + disp + " (build " + S(os, "BuildNumber") + "." + ubr + ")" + (inst.HasValue ? ", installed " + inst.Value.ToString("d MMM yyyy", App.Inv) : ""));
+            if (cpu != null)
+            {
+                double ghz = Convert.ToDouble(cpu["MaxClockSpeed"]) / 1000.0; string now = "";
+                try { using (var pc = new PerformanceCounter("Processor Information", "% Processor Performance", "_Total")) { pc.NextValue(); Thread.Sleep(300); now = ", running at " + (ghz * pc.NextValue() / 100).ToString("F1", App.Inv) + " GHz now"; } } catch { }
+                add("Processor", Regex.Replace(Regex.Replace(S(cpu, "Name"), @"\(R\)|\(TM\)", ""), @"\s+", " ") + " - " + S(cpu, "NumberOfCores") + " cores, " + S(cpu, "NumberOfLogicalProcessors") + " threads, " + ghz.ToString("F1", App.Inv) + " GHz base" + now);
+            }
+            var mods = Wmi("SELECT Capacity, ConfiguredClockSpeed, DeviceLocator FROM Win32_PhysicalMemory").ToList();
+            Mem m = Mem.Get();
+            if (mods.Count > 0)
+            {
+                long total = mods.Sum(o => Convert.ToInt64(o["Capacity"]));
+                string spd = mods.Select(o => S(o, "ConfiguredClockSpeed")).FirstOrDefault(x => x != "" && x != "0");
+                bool onb = mods.All(o => Regex.IsMatch(S(o, "DeviceLocator"), "on ?board|solder", RegexOptions.IgnoreCase));
+                add("Memory (RAM)", Math.Round(total / 1073741824.0) + " GB installed (" + mods.Count + " x " + Math.Round(Convert.ToInt64(mods[0]["Capacity"]) / 1073741824.0) + " GB" + (spd != null ? ", " + spd + " MT/s" : "") + ", " + (onb ? "soldered, not upgradeable" : "in slots") + ") - " + m.TotalGB.ToString(App.Inv) + " GB usable");
+            }
+            else add("Memory (RAM)", m.TotalGB.ToString(App.Inv) + " GB usable");
+            foreach (var g in Wmi("SELECT Name, DriverVersion, DriverDate, CurrentHorizontalResolution, CurrentVerticalResolution, CurrentRefreshRate FROM Win32_VideoController"))
+            {
+                DateTime? dd = D(g, "DriverDate");
+                add("Graphics", S(g, "Name") + (dd.HasValue ? " (driver " + S(g, "DriverVersion") + ", " + dd.Value.ToString("d MMM yyyy", App.Inv) + ")" : ""));
+                if (S(g, "CurrentHorizontalResolution") != "") add("Screen", S(g, "CurrentHorizontalResolution") + " x " + S(g, "CurrentVerticalResolution") + ", " + S(g, "CurrentRefreshRate") + " Hz");
+            }
+            foreach (var d in Wmi("SELECT FriendlyName, Size, MediaType, HealthStatus FROM MSFT_PhysicalDisk", @"root\Microsoft\Windows\Storage"))
+            {
+                string media = S(d, "MediaType") == "4" ? "SSD" : S(d, "MediaType") == "3" ? "hard disk" : "drive";
+                string health = S(d, "HealthStatus") == "0" ? "Healthy" : S(d, "HealthStatus") == "1" ? "Warning" : S(d, "HealthStatus") == "2" ? "Unhealthy" : "unknown";
+                add("Storage", S(d, "FriendlyName") + " - " + (Convert.ToInt64(d["Size"]) / 1073741824L) + " GB " + media + ", health: " + health);
+            }
+            live.UpdateDisk();
+            add("Disk space", live.DiskFreeGB + " GB free of " + live.DiskTotalGB + " GB on " + Path.GetPathRoot(Environment.SystemDirectory).TrimEnd('\\'));
+            var full = Wmi("SELECT FullChargedCapacity FROM BatteryFullChargedCapacity", @"root\wmi").FirstOrDefault();
+            if (full != null)
+            {
+                var design = Wmi("SELECT DesignedCapacity FROM BatteryStaticData", @"root\wmi").FirstOrDefault();
+                var bat = Wmi("SELECT EstimatedChargeRemaining FROM Win32_Battery").FirstOrDefault();
+                double fc = Convert.ToDouble(full["FullChargedCapacity"]);
+                add("Battery", "holds " + (fc / 1000).ToString("F1", App.Inv) + " Wh when full" + (design != null && S(design, "DesignedCapacity") != "" ? " (" + (int)(100 * fc / Convert.ToDouble(design["DesignedCapacity"])) + "% of new)" : "") + (bat != null ? ", now " + S(bat, "EstimatedChargeRemaining") + "%" : ""));
+            }
+            foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces())
+                if (n.OperationalStatus == OperationalStatus.Up && (n.NetworkInterfaceType == NetworkInterfaceType.Ethernet || n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) && n.Speed > 0 && !n.Description.ToLower().Contains("virtual"))
+                    add("Network", n.Description + " (" + (n.Speed >= 1000000000 ? (n.Speed / 1000000000.0).ToString("F1", App.Inv) + " Gbps" : (n.Speed / 1000000) + " Mbps") + ")");
+            DateTime? br = D(bios, "ReleaseDate");
+            add("BIOS", S(bios, "SMBIOSBIOSVersion") + (br.HasValue ? ", " + br.Value.ToString("d MMM yyyy", App.Inv) : ""));
+            DateTime? boot = D(os, "LastBootUpTime");
+            if (boot.HasValue) { TimeSpan ago = DateTime.Now - boot.Value; add("Last restart", boot.Value.ToString("ddd d MMM, HH:mm", App.Inv) + " (" + (ago.TotalDays >= 1 ? ago.TotalDays.ToString("F1", App.Inv) + " days ago" : (int)ago.TotalHours + " hours ago") + ")"); }
+            return rows;
+        }
+    }
+
     // ================================================================ memory health
     // Looks for memory that needs attention: hardware errors, crashes, Windows "low memory" warnings,
     // memory full for a long time, programs that keep growing (memory leaks) and page-file settings.
@@ -1100,7 +1184,7 @@ namespace PCCare
 
             tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point((int)(14 * S), (int)(5 * S)) };
             Controls.Add(tabs);
-            BuildDashboard(); BuildStartup(); BuildRunning(); BuildMemory(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
+            BuildDashboard(); BuildPc(); BuildStartup(); BuildRunning(); BuildMemory(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
             tabs.SelectedIndexChanged += OnTabChanged;
             BuildTray();
             set.ApplyStartup();
@@ -1443,6 +1527,30 @@ namespace PCCare
             Busy(LoadRunning);
         }
 
+        // ---------- My PC
+        TabPage tPc; ListView lvPc;
+        void BuildPc()
+        {
+            tPc = NewTab("My PC");
+            lvPc = NewList("Item", 200, "Details", 680); lvPc.MultiSelect = false;
+            Layout3(tPc, lvPc, Info("Handy facts about this computer - useful when you call for support or buy parts. This information stays on your computer."),
+                BottomBar(Btn("Copy all", OnPcCopy), Btn("Refresh", delegate { Busy(LoadPc); })));
+        }
+        void LoadPc()
+        {
+            lvPc.BeginUpdate(); lvPc.Items.Clear();
+            foreach (string[] r in SystemInfo.Get(live)) lvPc.Items.Add(new ListViewItem(r));
+            lvPc.EndUpdate();
+        }
+        void OnPcCopy(object sender, EventArgs e)
+        {
+            if (lvPc.Items.Count == 0) Busy(LoadPc);
+            string text = "This computer (from PC Care, " + DateTime.Now.ToString("d MMM yyyy", App.Inv) + ")\r\n" +
+                string.Join("\r\n", lvPc.Items.Cast<ListViewItem>().Select(i => i.Text + ": " + i.SubItems[1].Text));
+            Clipboard.SetText(text);
+            MessageBox.Show("Copied. You can paste it into an email or message.", "PC Care");
+        }
+
         // ---------- Memory health
         TabPage tMem; Label lblMemStatus, lblMemSummary; RichTextBox txtMem;
         readonly Dictionary<string, List<MemSample>> memTrack = new Dictionary<string, List<MemSample>>(StringComparer.OrdinalIgnoreCase);
@@ -1629,6 +1737,7 @@ namespace PCCare
             if (t == tStart && !loadedStart) Busy(LoadStartup);
             else if (t == tRun) Busy(LoadRunning);
             else if (t == tMem) Busy(LoadMemory);
+            else if (t == tPc && lvPc.Items.Count == 0) Busy(LoadPc);
             else if (t == tUn && !loadedUn) { lvUn.Items.Clear(); lvUn.Items.Add("Loading the list of installed programs..."); lvUn.Refresh(); Busy(LoadPrograms); }
             else if (t == tNet) LoadNet();
             else if (t == tRep && txtTips.TextLength == 0) Busy(LoadTips);
