@@ -663,9 +663,55 @@ namespace PCCare
             else t.Add(new Tip("Tip", "Test your internet", "Use the Network tab to check download speed and how quickly websites answer."));
             live.UpdateDisk();
             if (live.DiskTotalGB > 0 && live.DiskFreeGB < live.DiskTotalGB * 0.15) t.Add(new Tip("High", "Disk almost full (" + live.DiskFreeGB + " GB free)", "Uninstall programs you do not use, then Settings > System > Storage > Cleanup recommendations."));
+            StartupCheck(t);
             t.Add(new Tip("Tip", "Use \"Best performance\" when plugged in", "Settings > System > Power & battery > Power mode."));
             t.Add(new Tip("Tip", "One antivirus only", "Keep just one antivirus (Norton on this PC). Do not add a second antivirus or a \"PC cleaner\" - they slow each other down."));
             return t;
+        }
+
+        // Start-up / display check: forced power-offs (frozen or black screen on start or wake), Fast Startup, old graphics driver
+        static void StartupCheck(List<Tip> t)
+        {
+            try
+            {
+                bool fast = false;
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Power"))
+                    if (k != null) fast = Convert.ToInt32(k.GetValue("HiberbootEnabled", 0)) == 1;
+                int forced = 0;
+                string q = "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41) and TimeCreated[timediff(@SystemTime) <= 2592000000]]]";
+                using (var reader = new System.Diagnostics.Eventing.Reader.EventLogReader(new System.Diagnostics.Eventing.Reader.EventLogQuery("System", System.Diagnostics.Eventing.Reader.PathType.LogName, q)))
+                    while (reader.ReadEvent() != null) forced++;
+                if (forced >= 2)
+                    t.Add(new Tip("High", "The computer was switched off by force " + forced + " times in the last 30 days",
+                        "This usually means the screen stayed black, or it froze, when starting or waking up." +
+                        (fast ? " Fast Startup is on, which is a common cause on laptops: press 'Power button settings' on this tab > 'Change settings that are currently unavailable' > untick 'Turn on fast startup' > Save changes." : "") +
+                        " Also update the graphics driver (your computer maker's update app, or Windows Update > Advanced options > Optional updates). Next time the screen is black, first press Windows + Ctrl + Shift + B together: it restarts the display without losing your work."));
+                else if (fast)
+                    t.Add(new Tip("Tip", "If the screen is ever black after switching on", "Press Windows + Ctrl + Shift + B together to restart the display. If it keeps happening, turn off Fast Startup ('Power button settings' on this tab)."));
+            }
+            catch { }
+            try
+            {
+                // display adapters: driver date is stored as M-d-yyyy
+                using (RegistryKey cls = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                {
+                    if (cls == null) return;
+                    foreach (string sub in cls.GetSubKeyNames().Where(n => Regex.IsMatch(n, @"^\d{4}$")))
+                    {
+                        using (RegistryKey a = cls.OpenSubKey(sub))
+                        {
+                            string ds = a == null ? null : a.GetValue("DriverDate") as string; DateTime d;
+                            if (ds != null && DateTime.TryParseExact(ds, new[] { "M-d-yyyy", "MM-dd-yyyy" }, App.Inv, DateTimeStyles.None, out d) && d < DateTime.Now.AddMonths(-9))
+                            {
+                                t.Add(new Tip("Medium", "The graphics driver is " + (int)((DateTime.Now - d).TotalDays / 30) + " months old (" + (a.GetValue("DriverDesc") ?? "display adapter") + ")",
+                                    "Newer drivers fix display, sleep and wake problems. Use your computer maker's update app (for example HP Support Assistant), or Windows Update > Advanced options > Optional updates."));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
         }
 
         static string E(string s) { return WebUtility.HtmlEncode(s ?? ""); }
@@ -1370,6 +1416,7 @@ namespace PCCare
             top.Controls.Add(Btn("Create snapshot report", OnReport));
             top.Controls.Add(Btn("Open reports folder", delegate { Process.Start("explorer.exe", "\"" + App.ReportDir + "\""); }));
             top.Controls.Add(Btn("Refresh tips", delegate { Busy(LoadTips); }));
+            top.Controls.Add(Btn("Power button settings", delegate { Process.Start("control.exe", "/name Microsoft.PowerOptions /page pageGlobalSettings"); }));
             Layout3(tRep, txtTips, top);
         }
         void LoadTips()
