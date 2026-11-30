@@ -8,7 +8,7 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { throw "C# compiler not found at $csc" }
 
-$refs = '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Xml.dll', '/r:Microsoft.CSharp.dll', '/r:System.Management.dll'
+$refs = '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll', '/r:System.Xml.dll', '/r:Microsoft.CSharp.dll', '/r:System.Management.dll', '/r:System.ServiceProcess.dll'
 $common = '/nologo', '/target:winexe', '/optimize+', '/platform:anycpu', "/win32icon:$(Join-Path $src 'pccare.ico')", "/win32manifest:$(Join-Path $src 'app.manifest')"
 
 & $csc @common @refs "/out:$(Join-Path $dist 'PCCare.exe')" (Join-Path $src 'PCCare.cs') (Join-Path $src 'Common.cs')

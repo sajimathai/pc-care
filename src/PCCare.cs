@@ -1108,6 +1108,136 @@ namespace PCCare
         }
     }
 
+    // ================================================================ Audio / Battery / System checks
+    static class Checks
+    {
+        static List<System.Management.ManagementBaseObject> Wmi(string q, string scope = null)
+        {
+            var l = new List<System.Management.ManagementBaseObject>();
+            try { using (var s = scope == null ? new System.Management.ManagementObjectSearcher(q) : new System.Management.ManagementObjectSearcher(scope, q)) foreach (System.Management.ManagementBaseObject o in s.Get()) l.Add(o); } catch { }
+            return l;
+        }
+        static string S(System.Management.ManagementBaseObject o, string p) { try { return o == null || o[p] == null ? "" : Convert.ToString(o[p], App.Inv).Trim(); } catch { return ""; } }
+        static List<System.Diagnostics.Eventing.Reader.EventRecord> Ev(string log, string xpath, int max = 2000)
+        {
+            var l = new List<System.Diagnostics.Eventing.Reader.EventRecord>();
+            try { using (var r = new System.Diagnostics.Eventing.Reader.EventLogReader(new System.Diagnostics.Eventing.Reader.EventLogQuery(log, System.Diagnostics.Eventing.Reader.PathType.LogName, xpath))) { System.Diagnostics.Eventing.Reader.EventRecord e; while (l.Count < max && (e = r.ReadEvent()) != null) l.Add(e); } } catch { }
+            return l;
+        }
+        static string Days(int d) { return "TimeCreated[timediff(@SystemTime) <= " + ((long)d * 86400000L) + "]"; }
+        static void Row(GfxReport r, string k, string v) { if (!string.IsNullOrWhiteSpace(v)) r.Rows.Add(new[] { k, v.Trim() }); }
+        static void Find(GfxReport r, string l, string t, string d) { r.Findings.Add(new MemFinding(l, t, d)); }
+        static GfxReport Complete(GfxReport r, string goodTitle, string goodText)
+        {
+            if (!r.Findings.Any(x => x.Level == "Problem" || x.Level == "Attention" || x.Level == "Good")) Find(r, "Good", goodTitle, goodText);
+            r.Status = r.Findings.Any(x => x.Level == "Problem") ? "Problem" : r.Findings.Any(x => x.Level == "Attention") ? "Attention" : "Good";
+            return r;
+        }
+        static string RegValue(RegistryKey root, string path, string name) { try { using (RegistryKey k = root.OpenSubKey(path)) return k == null ? null : Convert.ToString(k.GetValue(name)); } catch { return null; } }
+
+        public static GfxReport Audio()
+        {
+            GfxReport r = new GfxReport();
+            var devs = Wmi("SELECT Name, Status FROM Win32_SoundDevice");
+            foreach (var d in devs) Row(r, "Sound hardware", S(d, "Name") + " - " + (S(d, "Status") == "OK" ? "working" : S(d, "Status")));
+            var ends = Wmi("SELECT Name, Status FROM Win32_PnPEntity WHERE PNPClass = 'AudioEndpoint'");
+            var spk = ends.Where(e => Regex.IsMatch(S(e, "Name"), "Speaker|Headphone|Headset|Output|Realtek|HDMI|Display") && !S(e, "Name").Contains("Microphone")).ToList();
+            var mic = ends.Where(e => Regex.IsMatch(S(e, "Name"), "Microphone|Mic|Headset")).ToList();
+            foreach (var e in spk) Row(r, "Speakers / output", S(e, "Name") + " - " + (S(e, "Status") == "OK" ? "ready" : S(e, "Status")));
+            foreach (var e in mic) Row(r, "Microphone", S(e, "Name") + " - " + (S(e, "Status") == "OK" ? "ready" : S(e, "Status")));
+            bool svcOk = true;
+            foreach (string n in new[] { "Audiosrv", "AudioEndpointBuilder" }) { try { using (var sc = new System.ServiceProcess.ServiceController(n)) if (sc.Status != System.ServiceProcess.ServiceControllerStatus.Running) svcOk = false; } catch { } }
+            Row(r, "Audio service", svcOk ? "Running" : "NOT running");
+            string cs = @"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+            bool micBlocked = RegValue(Registry.CurrentUser, cs, "Value") == "Deny" || RegValue(Registry.LocalMachine, cs.Replace("Software", "SOFTWARE"), "Value") == "Deny";
+            Row(r, "Microphone access", micBlocked ? "Blocked in Windows privacy settings" : "Allowed for apps");
+            foreach (var d in devs.Where(d => S(d, "Status") != "OK")) Find(r, "Problem", S(d, "Name") + " is not working (" + S(d, "Status") + ")", "Press \"Fix sound\". If it is still not working, update the sound driver with your computer maker's app or Device Manager.");
+            if (!svcOk) Find(r, "Problem", "The Windows audio service is not running", "There will be no sound. Press \"Fix sound (restart audio)\".");
+            if (spk.Count == 0) Find(r, "Attention", "No speaker or headphone output found", "Check that speakers or headphones are connected and switched on, then press \"Sound settings\".");
+            if (micBlocked) Find(r, "Attention", "Apps are not allowed to use the microphone", "Video calls and voice apps will not hear you. Press \"Microphone settings\" and switch microphone access on.");
+            Complete(r, "No sound problems found", "Speakers, microphone and the audio service are working. Press \"Play test sound\" to check by ear.");
+            Find(r, "Tip", "If there is no sound", "Check the volume and the speaker chosen (click the speaker icon near the clock), unplug and re-plug headphones or Bluetooth, then press \"Fix sound\". Keep the speaker grilles free of dust.");
+            return r;
+        }
+
+        public static GfxReport Battery()
+        {
+            GfxReport r = new GfxReport();
+            var bat = Wmi("SELECT Name, EstimatedChargeRemaining, EstimatedRunTime FROM Win32_Battery").FirstOrDefault();
+            if (bat == null) { Row(r, "Battery", "None (desktop computer or battery not detected)"); return Complete(r, "No battery to check", "This computer runs on mains power."); }
+            var design = Wmi("SELECT DesignedCapacity FROM BatteryStaticData", @"root\wmi").FirstOrDefault();
+            var full = Wmi("SELECT FullChargedCapacity FROM BatteryFullChargedCapacity", @"root\wmi").FirstOrDefault();
+            var cyc = Wmi("SELECT CycleCount FROM BatteryCycleCount", @"root\wmi").FirstOrDefault();
+            var st = Wmi("SELECT PowerOnline, Charging FROM BatteryStatus", @"root\wmi").FirstOrDefault();
+            bool online = S(st, "PowerOnline") == "True", charging = S(st, "Charging") == "True";
+            int charge = 0; int.TryParse(S(bat, "EstimatedChargeRemaining"), out charge);
+            Row(r, "Battery", S(bat, "Name"));
+            Row(r, "Charge now", charge + "% (" + (charging ? "charging" : online ? "plugged in" : "on battery") + ")");
+            int run; if (!online && int.TryParse(S(bat, "EstimatedRunTime"), out run) && run < 10000) Row(r, "Time left", "about " + (run / 60) + " h " + (run % 60) + " min");
+            double fc = 0, dc = 0; double.TryParse(S(full, "FullChargedCapacity"), NumberStyles.Float, App.Inv, out fc); double.TryParse(S(design, "DesignedCapacity"), NumberStyles.Float, App.Inv, out dc);
+            if (fc > 0) Row(r, "Holds when full", (fc / 1000).ToString("F1", App.Inv) + " Wh");
+            if (dc > 0) Row(r, "Holds when new", (dc / 1000).ToString("F1", App.Inv) + " Wh");
+            int health = -1; if (fc > 0 && dc > 0) { health = Math.Min(100, (int)(100 * fc / dc)); Row(r, "Battery health", health + "%"); }
+            int cycles = 0; int.TryParse(S(cyc, "CycleCount"), out cycles); if (cycles > 0) Row(r, "Charge cycles", cycles.ToString());
+            if (health >= 0)
+            {
+                if (health < 60) Find(r, "Problem", "The battery has worn down to " + health + "% of its original size", "It will run out much sooner than when new. A replacement battery from the computer maker will fix this.");
+                else if (health < 80) Find(r, "Attention", "The battery holds " + health + "% of its original charge", "Normal wear for an older battery. Follow the care tips below to slow it down.");
+                else Find(r, "Good", "The battery is healthy (" + health + "% of its original size)", "No action needed.");
+            }
+            if (cycles >= 500) Find(r, "Tip", "The battery has been through " + cycles + " charge cycles", "Most laptop batteries are designed for 300-1000 cycles.");
+            if (!online && charge <= 15) Find(r, "Attention", "The battery is low (" + charge + "%)", "Plug in the charger soon to avoid losing work.");
+            Complete(r, "No battery problems found", "The battery is charging and holding charge normally.");
+            Find(r, "Tip", "Caring for your battery", "Batteries last longest between about 20% and 80%. If the laptop is plugged in most of the time, turn on battery care in your computer maker's app (on HP: myHP, or \"Adaptive Battery Optimizer\" in the BIOS) so it does not sit at 100%. Avoid heat. \"Battery report\" shows its full history.");
+            return r;
+        }
+
+        public static GfxReport SystemCheck(Live live)
+        {
+            GfxReport r = new GfxReport();
+            var os = Wmi("SELECT Caption, LastBootUpTime FROM Win32_OperatingSystem").FirstOrDefault();
+            string disp = RegValue(RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64), @"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "DisplayVersion");
+            Row(r, "Windows", Regex.Replace(S(os, "Caption"), "^Microsoft ", "") + ", version " + disp);
+            TimeSpan up = TimeSpan.Zero;
+            if (S(os, "LastBootUpTime") != "") { DateTime boot = System.Management.ManagementDateTimeConverter.ToDateTime(S(os, "LastBootUpTime")); up = DateTime.Now - boot; Row(r, "Running since", boot.ToString("ddd d MMM, HH:mm", App.Inv) + " (" + (up.TotalDays >= 1 ? up.TotalDays.ToString("F1", App.Inv) + " days" : (int)up.TotalHours + ((int)up.TotalHours == 1 ? " hour" : " hours")) + ")"); }
+            DateTime lastUpd = DateTime.MinValue; string kb = "";
+            foreach (var h in Wmi("SELECT HotFixID, InstalledOn FROM Win32_QuickFixEngineering"))
+            { DateTime d; if (DateTime.TryParse(S(h, "InstalledOn"), CultureInfo.GetCultureInfo("en-US"), DateTimeStyles.None, out d) && d > lastUpd) { lastUpd = d; kb = S(h, "HotFixID"); } }
+            if (lastUpd > DateTime.MinValue) Row(r, "Last Windows update", lastUpd.ToString("d MMM yyyy", App.Inv) + " (" + kb + ")");
+            bool pending = false;
+            try { using (var b = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64)) pending = b.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") != null || b.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") != null; } catch { }
+            Row(r, "Restart needed", pending ? "Yes - to finish installing updates" : "No");
+            var av = Wmi("SELECT displayName, productState FROM AntiVirusProduct", @"root\SecurityCenter2");
+            var avOn = av.Where(a => { int ps; return int.TryParse(S(a, "productState"), out ps) && (ps & 0x1000) != 0; }).Select(a => S(a, "displayName")).ToList();
+            Row(r, "Antivirus", avOn.Count > 0 ? string.Join(", ", avOn) + " (active)" : "None active");
+            bool diskBad = false;
+            foreach (var d in Wmi("SELECT FriendlyName, HealthStatus FROM MSFT_PhysicalDisk", @"root\Microsoft\Windows\Storage"))
+            { string hs = S(d, "HealthStatus"); Row(r, "Disk health", S(d, "FriendlyName") + ": " + (hs == "0" ? "Healthy" : hs == "1" ? "Warning" : hs == "2" ? "Unhealthy" : "unknown")); if (hs == "1" || hs == "2") diskBad = true; }
+            live.UpdateDisk(); Row(r, "Disk space", live.DiskFreeGB + " GB free of " + live.DiskTotalGB + " GB");
+            var crash = Ev("Application", "*[System[Provider[@Name='Application Error'] and (EventID=1000) and " + Days(7) + "]]");
+            int hang = Ev("Application", "*[System[Provider[@Name='Application Hang'] and " + Days(7) + "]]").Count;
+            string top = string.Join(", ", crash.Select(e => { try { return Convert.ToString(e.Properties[0].Value); } catch { return "?"; } }).GroupBy(n => n).OrderByDescending(g => g.Count()).Take(3).Select(g => g.Key + " x" + g.Count()));
+            Row(r, "Programs crashed (7 days)", crash.Count > 0 ? crash.Count + ": " + top : "None");
+            Row(r, "Programs froze (7 days)", hang > 0 ? hang.ToString() : "None");
+            int bsod = Ev("System", "*[System[Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and " + Days(30) + "]]").Count;
+            int forced = Ev("System", "*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41) and " + Days(30) + "]]").Count;
+            Row(r, "Blue screens (30 days)", bsod > 0 ? bsod.ToString() : "None");
+            Row(r, "Unexpected shut-downs (30 days)", forced > 0 ? forced.ToString() : "None");
+            if (diskBad) Find(r, "Problem", "A disk reports a health problem", "Back up your files now (OneDrive or an external drive), then press \"Check disk\" and contact the computer maker.");
+            if (bsod > 0) Find(r, "Problem", bsod + " blue screen(s) in the last 30 days", "Install Windows and driver updates, then press \"Repair Windows files\". The Memory health tab can test the memory chips.");
+            if (forced >= 2) Find(r, "Attention", "Switched off by force " + forced + " times in 30 days", "Usually a black screen or freeze on start/wake - see the Graphics and BIOS tabs.");
+            if (crash.Count >= 5) Find(r, "Attention", "Programs crashed " + crash.Count + " times this week", "Update the programs that crash (listed above). If Windows programs crash, press \"Repair Windows files\".");
+            if (pending) Find(r, "Attention", "Windows is waiting for a restart", "Updates are only finished after a restart: Start > Power > Restart.");
+            if (lastUpd > DateTime.MinValue && lastUpd < DateTime.Now.AddDays(-45)) Find(r, "Attention", "No Windows update installed since " + lastUpd.ToString("d MMM yyyy", App.Inv), "Press \"Windows Update\" and install the updates. They fix security holes and many problems.");
+            if (avOn.Count == 0) Find(r, "Problem", "No antivirus is active", "Open Windows Security and switch on virus protection.");
+            if (live.DiskTotalGB > 0 && live.DiskFreeGB < live.DiskTotalGB * 0.15) Find(r, "Attention", "Disk almost full (" + live.DiskFreeGB + " GB free)", "Uninstall programs you do not use, then Settings > System > Storage > Cleanup recommendations.");
+            if (up.TotalDays >= 7) Find(r, "Tip", "Not restarted for " + (int)up.TotalDays + " days", "Restart every few days to clear memory and finish updates.");
+            Complete(r, "Windows is healthy", "No crashes, disk problems or missing updates found.");
+            Find(r, "Tip", "Keeping Windows healthy", "Restart every few days, install Windows updates, keep one antivirus, and keep at least 15% of the disk free. If Windows itself misbehaves, \"Repair Windows files\" fixes damaged system files; \"Reliability history\" shows what went wrong and when.");
+            return r;
+        }
+    }
+
     // ================================================================ memory health
     // Looks for memory that needs attention: hardware errors, crashes, Windows "low memory" warnings,
     // memory full for a long time, programs that keep growing (memory leaks) and page-file settings.
@@ -1372,9 +1502,9 @@ namespace PCCare
             MinimumSize = new Size((int)(700 * S), (int)(480 * S));
             StartPosition = FormStartPosition.CenterScreen;
 
-            tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point((int)(14 * S), (int)(5 * S)) };
+            tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point((int)(14 * S), (int)(5 * S)), Multiline = true };
             Controls.Add(tabs);
-            BuildDashboard(); BuildPc(); BuildStartup(); BuildRunning(); BuildMemory(); BuildGraphics(); BuildBios(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
+            BuildDashboard(); BuildPc(); BuildStartup(); BuildRunning(); BuildMemory(); BuildGraphics(); BuildBios(); BuildExtraChecks(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
             tabs.SelectedIndexChanged += OnTabChanged;
             BuildTray();
             set.ApplyStartup();
@@ -1880,6 +2010,78 @@ namespace PCCare
             tBios.Text = r.Status == "Good" ? "BIOS" : "BIOS (!)";
         }
 
+        // ---------- generic check tabs (Audio, Battery, System)
+        class CheckTab { public TabPage Tab; public string Title, Noun; public Label Status; public ListView Lv; public RichTextBox Txt; public Func<GfxReport> Run; }
+        readonly List<CheckTab> checkTabs = new List<CheckTab>();
+        void BuildCheckTab(string title, string noun, Func<GfxReport> run, params Button[] buttons)
+        {
+            CheckTab c = new CheckTab { Title = title, Noun = noun, Run = run, Tab = NewTab(title) };
+            c.Status = new Label { Text = "Checking...", Font = big, Dock = DockStyle.Top, Height = (int)(40 * S), Padding = new Padding((int)(6 * S), (int)(8 * S), 0, 0) };
+            c.Lv = new ListView { View = View.Details, FullRowSelect = true, HeaderStyle = ColumnHeaderStyle.None, Dock = DockStyle.Top, Height = (int)(236 * S) };
+            c.Lv.Columns.Add("Item", (int)(220 * S)); c.Lv.Columns.Add("Details", (int)(660 * S));
+            c.Txt = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = SystemColors.Window };
+            c.Tab.Controls.Add(c.Txt); c.Tab.Controls.Add(c.Lv); c.Tab.Controls.Add(c.Status); c.Tab.Controls.Add(BottomBar(buttons));
+            c.Txt.BringToFront();
+            checkTabs.Add(c);
+        }
+        void LoadCheck(CheckTab c)
+        {
+            GfxReport r = c.Run();
+            c.Status.Text = r.Status == "Problem" ? c.Noun + " has a problem - see below" : r.Status == "Attention" ? c.Noun + " needs attention" : c.Noun + " is fine";
+            c.Status.ForeColor = r.Status == "Problem" ? Red : r.Status == "Attention" ? Amber : Green;
+            c.Lv.BeginUpdate(); c.Lv.Items.Clear(); foreach (string[] x in r.Rows) c.Lv.Items.Add(new ListViewItem(x)); c.Lv.EndUpdate();
+            c.Txt.Clear();
+            string[] order = { "Problem", "Attention", "Good", "Tip" };
+            foreach (MemFinding x in r.Findings.OrderBy(x => Array.IndexOf(order, x.Level)))
+            {
+                c.Txt.SelectionFont = bold;
+                c.Txt.SelectionColor = x.Level == "Problem" ? Red : x.Level == "Attention" ? Amber : x.Level == "Good" ? Green : Color.FromArgb(37, 99, 235);
+                c.Txt.AppendText("[" + x.Level + "]  " + x.Title + "\n");
+                c.Txt.SelectionFont = Font; c.Txt.SelectionColor = SystemColors.WindowText;
+                c.Txt.AppendText(x.Detail + "\n\n");
+            }
+            c.Tab.Text = r.Status == "Good" ? c.Title : c.Title + " (!)";
+        }
+        static void Open(string target, string args = null) { try { if (args == null) Process.Start(target); else Process.Start(target, args); } catch { } }
+        static void RunAdmin(string what, string command)
+        {
+            if (MessageBox.Show(what + "\n\nWindows will ask for administrator permission, then a window shows the progress. Leave it open until it says it has finished.", "PC Care", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+            try { Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -NoExit -Command " + command) { Verb = "runas", UseShellExecute = true }); }
+            catch { MessageBox.Show("It was not started (administrator permission was not given).", "PC Care"); }
+        }
+        void BuildExtraChecks()
+        {
+            BuildCheckTab("Audio", "Sound", Checks.Audio,
+                Btn("Play test sound", delegate
+                {
+                    try { new System.Media.SoundPlayer(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Media\Windows Notify System Generic.wav")).PlaySync(); new System.Media.SoundPlayer(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Media\Windows Background.wav")).Play();
+                          MessageBox.Show("Did you hear two sounds?\n\nIf not: check the volume (speaker icon near the clock) and that the right speaker or headphones are chosen in 'Sound settings'.", "PC Care"); }
+                    catch { MessageBox.Show("The test sound could not play - press \"Fix sound\".", "PC Care"); }
+                }),
+                Btn("Sound settings", delegate { Open("ms-settings:sound"); }),
+                Btn("Microphone settings", delegate { Open("ms-settings:privacy-microphone"); }),
+                Btn("Fix sound (restart audio)", delegate { RunAdmin("This restarts the Windows audio service, which fixes most cases of no sound or a stuck microphone.", "Restart-Service AudioEndpointBuilder -Force; Start-Service Audiosrv; 'Done - the audio service was restarted. You can close this window.'"); }),
+                Btn("Troubleshooters", delegate { Open("ms-settings:troubleshoot"); }));
+            BuildCheckTab("Battery", "Battery", Checks.Battery,
+                Btn("Battery report", delegate
+                {
+                    Busy(delegate
+                    {
+                        string outFile = Path.Combine(App.ReportDir, "Battery-report-" + DateTime.Now.ToString("yyyy-MM-dd_HHmm", App.Inv) + ".html");
+                        using (Process p = Process.Start(new ProcessStartInfo("powercfg.exe", "/batteryreport /output \"" + outFile + "\"") { UseShellExecute = false, CreateNoWindow = true })) p.WaitForExit(30000);
+                        if (File.Exists(outFile)) Process.Start(outFile);
+                    });
+                }),
+                Btn("Power & battery settings", delegate { Open("ms-settings:batterysaver"); }),
+                Btn("Power button settings", delegate { Open("control.exe", "/name Microsoft.PowerOptions /page pageGlobalSettings"); }));
+            BuildCheckTab("System", "Windows", delegate { return Checks.SystemCheck(live); },
+                Btn("Repair Windows files", delegate { RunAdmin("This checks Windows' own files and repairs damaged ones (SFC, then DISM). It takes 15-30 minutes; you can keep working.", "sfc /scannow; DISM /Online /Cleanup-Image /RestoreHealth; 'Finished. Restart the computer if anything was repaired. You can close this window.'"); }),
+                Btn("Check disk", delegate { RunAdmin("This checks the C: drive for file-system errors while Windows runs (read-only scan, a few minutes).", "chkdsk C: /scan; 'Finished. You can close this window.'"); }),
+                Btn("Reliability history", delegate { Open("perfmon.exe", "/rel"); }),
+                Btn("Windows Update", delegate { Open("ms-settings:windowsupdate"); }),
+                Btn("Troubleshooters", delegate { Open("ms-settings:troubleshoot"); }));
+        }
+
         // ---------- Uninstall
         void BuildUninstall()
         {
@@ -2007,6 +2209,7 @@ namespace PCCare
             else if (t == tPc && lvPc.Items.Count == 0) Busy(LoadPc);
             else if (t == tGfx) Busy(LoadGraphics);
             else if (t == tBios) Busy(LoadBios);
+            else if (checkTabs.Any(x => x.Tab == t)) { CheckTab c = checkTabs.First(x => x.Tab == t); Busy(delegate { LoadCheck(c); }); }
             else if (t == tUn && !loadedUn) { lvUn.Items.Clear(); lvUn.Items.Add("Loading the list of installed programs..."); lvUn.Refresh(); Busy(LoadPrograms); }
             else if (t == tNet) LoadNet();
             else if (t == tRep && txtTips.TextLength == 0) Busy(LoadTips);

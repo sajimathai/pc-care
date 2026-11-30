@@ -8,6 +8,9 @@ A small, free Windows tool that shows what is slowing your computer down and let
 - **Running apps** â€“ close programs politely (they can ask you to save first), or force-close a stuck one
 - **Graphics** – graphics card, type (integrated or dedicated), graphics memory, driver age, screen and usage; checks for display driver resets, graphics error snapshots and black-screen restarts; Reset display (Windows + Ctrl + Shift + B), driver update, DirectX test, Device Manager and graphics settings, plus care tips
 - **BIOS** – BIOS version, date and age, embedded controller, UEFI mode, Secure Boot and TPM; flags failed Secure Boot firmware updates; safe BIOS-update guidance, System Information, Device security and how to open BIOS settings
+- **Audio** – sound hardware, speakers, microphone, audio service and microphone permission; test sound, sound and microphone settings, Fix sound (restarts the audio service), troubleshooters
+- **Battery** – charge, time left, health (now vs new capacity), charge cycles; battery report, power settings and care tips
+- **System** – Windows version, uptime, last update, pending restart, antivirus, disk health and space, program crashes and freezes, blue screens and forced shut-downs; Repair Windows files (SFC + DISM), Check disk, Reliability history
 - **Uninstall** â€“ list installed programs and Store apps and open their own uninstaller, with a note on what to keep
 - **Network** â€“ internet speed test (only when you press the button)
 - **Report & Tips** â€“ an HTML health report and suggestions
