@@ -80,6 +80,7 @@ namespace PCCare
         [DllImport("kernel32.dll")] public static extern bool GlobalMemoryStatusEx([In, Out] MEMSTAT m);
         [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] public static extern int SHLoadIndirectString(string src, StringBuilder outBuf, int cch, IntPtr reserved);
         [DllImport("psapi.dll")] public static extern bool EmptyWorkingSet(IntPtr h);
+        [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
@@ -899,6 +900,7 @@ namespace PCCare
         Label lblStatus, lblNet, lblDisk, lblTop, lblNetRes;
         readonly Dictionary<string, ProgressBar> bars = new Dictionary<string, ProgressBar>();
         readonly Dictionary<string, Label> vals = new Dictionary<string, Label>();
+        readonly Dictionary<string, int> barState = new Dictionary<string, int>();
         ListView lvStart, lvRun, lvUn, lvNet;
         TextBox txtSearch; RichTextBox txtTips; Button btnNet;
         List<ProgramInfo> programs = new List<ProgramInfo>();
@@ -1124,6 +1126,9 @@ namespace PCCare
         {
             bars[key].Value = Math.Max(0, Math.Min(100, val)); vals[key].Text = text;
             vals[key].ForeColor = val >= 85 ? Red : val >= 70 ? Amber : Green;
+            // bar colour: Windows progress-bar states 1 = green, 3 = yellow, 2 = red (only set when it changes)
+            int state = val >= 85 ? 2 : val >= 70 ? 3 : 1, old;
+            if (!barState.TryGetValue(key, out old) || old != state) { Native.SendMessage(bars[key].Handle, 0x410, (IntPtr)state, IntPtr.Zero); barState[key] = state; }
         }
 
         void OnTick(object sender, EventArgs e)
