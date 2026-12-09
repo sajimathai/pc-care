@@ -1,21 +1,21 @@
-# PC Care
+﻿# PC Care
 
 A small, free Windows tool that shows what is slowing your computer down and lets you fix it yourself, in plain language.
 
-- **Dashboard** – live processor, memory, graphics, disk and network use, and the programs using the most memory
-- **My PC** – brand, model, product and serial number, PC name, Windows version, processor and speed, memory, graphics, screen, storage health, battery, network and BIOS, with a Copy all button
-- **Startup apps** – switch programs on or off at Windows start (registry Run entries, Startup folders and Store app startup tasks), or start/stop them now
-- **Running apps** – close programs politely (they can ask you to save first), or force-close a stuck one
-- **Graphics** – graphics card, type (integrated or dedicated), graphics memory, driver age, screen and usage; checks for display driver resets, graphics error snapshots and black-screen restarts; Reset display (Windows + Ctrl + Shift + B), driver update, DirectX test, Device Manager and graphics settings, plus care tips
-- **BIOS** – BIOS version, date and age, embedded controller, UEFI mode, Secure Boot and TPM; flags failed Secure Boot firmware updates; safe BIOS-update guidance, System Information, Device security and how to open BIOS settings
-- **Audio** – sound hardware, speakers, microphone, audio service and microphone permission; test sound, sound and microphone settings, Fix sound (restarts the audio service), troubleshooters
-- **Battery** – charge, time left, health (now vs new capacity), charge cycles; battery report, power settings and care tips
-- **Security & AI safety** – antivirus and firewall status, disk encryption, Memory integrity, Smart App Control, UAC, Remote Desktop, remote-control apps scammers use, which apps used the camera and microphone, unusual start-up items; advice on AI voice/video scams, fake tech support, AI-written phishing and safe use of AI chat; links to Windows Security, a website safety check and a data-breach check
-- **System** – Windows version, uptime, last update, pending restart, antivirus, disk health and space, program crashes and freezes, blue screens and forced shut-downs; Repair Windows files (SFC + DISM), Check disk, Reliability history
-- **Uninstall** – list installed programs and Store apps and open their own uninstaller, with a note on what to keep
-- **Network** – internet speed test (only when you press the button)
-- **Report & Tips** – an HTML health report and suggestions
-- **Settings** – optional automatic clean-up: free memory when it gets full, close apps *you* choose after they are unused, start with Windows (quietly near the clock)
+- **Dashboard** â€“ live processor, memory, graphics, disk and network use, and the programs using the most memory
+- **My PC** â€“ brand, model, product and serial number, PC name, Windows version, processor and speed, memory, graphics, screen, storage health, battery, network and BIOS, with a Copy all button
+- **Startup apps** â€“ switch programs on or off at Windows start (registry Run entries, Startup folders and Store app startup tasks), or start/stop them now
+- **Running apps** â€“ close programs politely (they can ask you to save first), or force-close a stuck one
+- **Graphics** â€“ graphics card, type (integrated or dedicated), graphics memory, driver age, screen and usage; checks for display driver resets, graphics error snapshots and black-screen restarts; Reset display (Windows + Ctrl + Shift + B), driver update, DirectX test, Device Manager and graphics settings, plus care tips
+- **BIOS** â€“ BIOS version, date and age, embedded controller, UEFI mode, Secure Boot and TPM; flags failed Secure Boot firmware updates; safe BIOS-update guidance, System Information, Device security and how to open BIOS settings
+- **Audio** â€“ sound hardware, speakers, microphone, audio service and microphone permission; test sound, sound and microphone settings, Fix sound (restarts the audio service), troubleshooters
+- **Battery** â€“ charge, time left, health (now vs new capacity), charge cycles; battery report, power settings and care tips
+- **Security & AI safety** â€“ antivirus and firewall status, disk encryption, Memory integrity, Smart App Control, UAC, Remote Desktop, remote-control apps scammers use, which apps used the camera and microphone, unusual start-up items; advice on AI voice/video scams, fake tech support, AI-written phishing and safe use of AI chat; links to Windows Security, a website safety check and a data-breach check
+- **System** â€“ Windows version, uptime, last update, pending restart, antivirus, disk health and space, program crashes and freezes, blue screens and forced shut-downs; Repair Windows files (SFC + DISM), Check disk, Reliability history
+- **Uninstall** â€“ list installed programs and Store apps and open their own uninstaller, with a note on what to keep
+- **Network** â€“ internet speed test (only when you press the button)
+- **Report & Tips** â€“ an HTML health report and suggestions
+- **Settings** â€“ optional automatic clean-up: free memory when it gets full, close apps *you* choose after they are unused, start with Windows (quietly near the clock)
 
 PC Care never closes Windows components or security software, and it changes nothing until you click a button or tick a setting.
 
@@ -59,4 +59,4 @@ Every release is built from this repository by GitHub Actions and signed only af
 
 ## Licence
 
-MIT – see [LICENSE](LICENSE).
+MIT â€“ see [LICENSE](LICENSE).

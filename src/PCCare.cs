@@ -1135,6 +1135,102 @@ namespace PCCare
         }
         static string RegValue(RegistryKey root, string path, string name) { try { using (RegistryKey k = root.OpenSubKey(path)) return k == null ? null : Convert.ToString(k.GetValue(name)); } catch { return null; } }
 
+        // ---------- Wi-Fi & printer
+        public static bool Tcp(string host, int port, int ms)
+        {
+            try { using (var c = new System.Net.Sockets.TcpClient()) { var t = c.ConnectAsync(host, port); return t.Wait(ms) && c.Connected; } } catch { return false; }
+        }
+        static bool PingOk(string host) { try { using (var p = new Ping()) return p.Send(host, 1200).Status == IPStatus.Success; } catch { return false; } }
+        public static bool IsRealPrinter(string port, string driver)
+        {
+            return !Regex.IsMatch(port ?? "", "^(PORTPROMPT|nul|FILE|SHRFAX|XPS|ORPORT|Microsoft)", RegexOptions.IgnoreCase) && !Regex.IsMatch(driver ?? "", "OneNote|PDF|XPS|Fax", RegexOptions.IgnoreCase);
+        }
+        public static GfxReport NetFix()
+        {
+            GfxReport r = new GfxReport();
+            NetworkInterface nic = null; UnicastIPAddressInformation ip = null; GatewayIPAddressInformation gw = null;
+            foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (n.OperationalStatus != OperationalStatus.Up || n.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                var props = n.GetIPProperties();
+                var g = props.GatewayAddresses.FirstOrDefault(x => x.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !x.Address.Equals(IPAddress.Any));
+                if (g == null) continue;
+                nic = n; gw = g; ip = props.UnicastAddresses.FirstOrDefault(x => x.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork); break;
+            }
+            if (nic == null)
+            {
+                Row(r, "Connection", "Not connected");
+                Find(r, "Problem", "Not connected to any network", "Click the Wi-Fi icon near the clock and choose your network. If it is not listed, make sure Airplane mode is off and the router is on, then press \"Fix Wi-Fi connection\".");
+            }
+            else
+            {
+                string ipText = ip == null ? "" : ip.Address.ToString(), gwText = gw.Address.ToString();
+                var prof = Wmi("SELECT Name, NetworkCategory, InterfaceAlias FROM MSFT_NetConnectionProfile", @"root\StandardCimv2").FirstOrDefault(x => S(x, "InterfaceAlias") == nic.Name) ?? Wmi("SELECT Name, NetworkCategory, InterfaceAlias FROM MSFT_NetConnectionProfile", @"root\StandardCimv2").FirstOrDefault();
+                Row(r, "Connected to", (prof == null ? nic.Name : S(prof, "Name")) + " (" + nic.Name + ")");
+                Row(r, "This computer", ipText);
+                bool gwOk = PingOk(gwText);
+                Row(r, "Router", gwText + " - " + (gwOk ? "answering" : "NOT answering"));
+                bool dnsOk = false; try { dnsOk = Dns.GetHostAddresses("www.microsoft.com").Length > 0; } catch { }
+                bool netOk = Tcp("www.microsoft.com", 443, 2500) || Tcp("1.1.1.1", 443, 2500);
+                Row(r, "Internet", netOk ? "working" : dnsOk ? "names work but sites do not answer" : "NOT working");
+                if (ipText.StartsWith("169.254.")) Find(r, "Problem", "No address from the router", "The computer did not get an address from the router. Press \"Fix Wi-Fi connection\"; if that does not help, switch the router off for 30 seconds and on again.");
+                else if (!gwOk && !netOk) Find(r, "Problem", "The router is not answering", "Move closer to the router or restart it (off 30 seconds, then on). Then press \"Fix Wi-Fi connection\".");
+                else if (!netOk) Find(r, "Attention", "Connected, but no internet", "Your Wi-Fi works but the internet does not. Restart the router; if it still fails, your internet provider may have an outage. \"Fix Wi-Fi connection\" clears old address records too.");
+                if (prof != null && S(prof, "NetworkCategory") == "0") Find(r, "Attention", "Home network is set to Public", "On a Public network Windows hides printers and other devices. If this is your home or office Wi-Fi: Wi-Fi settings > your network > Network profile type > Private.");
+            }
+            bool spOk = false; try { using (var sc = new System.ServiceProcess.ServiceController("Spooler")) spOk = sc.Status == System.ServiceProcess.ServiceControllerStatus.Running; } catch { }
+            Row(r, "Printing service", spOk ? "Running" : "NOT running");
+            if (!spOk) Find(r, "Problem", "The printing service is stopped", "Press \"Fix printing (restart)\".");
+            var ports = Wmi("SELECT Name, HostAddress FROM Win32_TCPIPPrinterPort").ToDictionary(x => S(x, "Name"), x => S(x, "HostAddress"), StringComparer.OrdinalIgnoreCase);
+            var jobs = Wmi("SELECT Name FROM Win32_PrintJob").Select(x => S(x, "Name")).ToList();
+            var printers = Wmi("SELECT Name, PortName, DriverName, WorkOffline, ExtendedPrinterStatus, DetectedErrorState FROM Win32_Printer").Where(x => IsRealPrinter(S(x, "PortName"), S(x, "DriverName"))).ToList();
+            if (printers.Count == 0) { Row(r, "Printers", "None installed"); Find(r, "Tip", "No printer installed", "Press \"Printers\" > Add device, with the printer switched on and on the same Wi-Fi."); }
+            foreach (var p in printers)
+            {
+                string name = S(p, "Name"), port = S(p, "PortName");
+                int waiting = jobs.Count(j => j.StartsWith(name + ",", StringComparison.OrdinalIgnoreCase));
+                bool wsd = port.StartsWith("WSD", StringComparison.OrdinalIgnoreCase), usb = port.StartsWith("USB", StringComparison.OrdinalIgnoreCase);
+                string host = null; if (ports.ContainsKey(port)) host = ports[port]; else if (port.StartsWith("IP_")) host = port.Substring(3);
+                bool? reach = null; if (!string.IsNullOrEmpty(host)) reach = Tcp(host, 9100, 800) || Tcp(host, 631, 800) || Tcp(host, 80, 800);
+                bool offline = S(p, "WorkOffline") == "True" || reach == false || S(p, "ExtendedPrinterStatus") == "7" || S(p, "DetectedErrorState") == "9";
+                string how = usb ? "USB cable" : wsd ? "Wi-Fi (automatic \"WSD\" link)" : !string.IsNullOrEmpty(host) ? "Wi-Fi at " + host : port;
+                Row(r, name, how + " - " + (offline ? "OFFLINE" : "ready") + (waiting > 0 ? " - " + waiting + " waiting to print" : ""));
+                if (offline && !usb)
+                    Find(r, "Problem", name + " cannot be reached", "The computer cannot find the printer on your Wi-Fi. Check on the printer:\n 1. It is switched on and not showing an error.\n 2. It is on the SAME Wi-Fi as this computer (printer menu > Network > WLAN > Status). Most printers only use 2.4 GHz Wi-Fi; mesh routers (eero, Google, Deco) sometimes push them off. If it is not connected, run the printer's Wi-Fi 'Setup Wizard' and choose your network.\n 3. Then press 'Find my printer' - PC Care finds it and fixes the connection so it keeps working every day.");
+                else if (wsd)
+                    Find(r, "Attention", name + " uses an unreliable automatic link", "Printers added automatically (\"WSD\") often show Offline the next day. Press \"Find my printer\": PC Care links it by its network address instead, which is much more reliable.");
+                if (offline && waiting > 0) Find(r, "Tip", waiting + " document(s) waiting", "They print by themselves once the printer is reachable again.");
+            }
+            Find(r, "Tip", "Keep the printer reachable every day", "In your router app (for example eero: Devices > the printer > Advanced > Reserve IP address) give the printer a fixed address. Then it never changes and Windows always finds it.");
+            return Complete(r, "Wi-Fi and printing are working", "The internet answers and your printers can be reached.");
+        }
+        // returns "ip|hostname" for every device on this network that accepts print jobs (port 9100)
+        public static List<string> ScanPrinters()
+        {
+            var found = new List<string>();
+            string pre = null;
+            foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (n.OperationalStatus != OperationalStatus.Up) continue;
+                var props = n.GetIPProperties();
+                if (!props.GatewayAddresses.Any(x => x.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)) continue;
+                var a = props.UnicastAddresses.FirstOrDefault(x => x.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork);
+                if (a != null) { var b = a.Address.GetAddressBytes(); pre = b[0] + "." + b[1] + "." + b[2] + "."; break; }
+            }
+            if (pre == null) return found;
+            var pings = new List<Tuple<string, System.Threading.Tasks.Task<PingReply>>>();
+            for (int i = 1; i < 255; i++) { string a = pre + i; pings.Add(Tuple.Create(a, new Ping().SendPingAsync(a, 900))); }
+            try { System.Threading.Tasks.Task.WaitAll(pings.Select(x => (System.Threading.Tasks.Task)x.Item2).ToArray(), 6000); } catch { }
+            foreach (var x in pings)
+            {
+                if (x.Item2.Status != System.Threading.Tasks.TaskStatus.RanToCompletion || x.Item2.Result.Status != IPStatus.Success) continue;
+                if (!Tcp(x.Item1, 9100, 600)) continue;
+                string hn = ""; try { hn = Dns.GetHostEntry(x.Item1).HostName; } catch { }
+                found.Add(x.Item1 + "|" + hn);
+            }
+            return found;
+        }
+
         public static GfxReport Audio()
         {
             GfxReport r = new GfxReport();
@@ -1613,6 +1709,7 @@ namespace PCCare
             var groups = new List<Tuple<string, Tuple<TabPage, string>[]>> {
                 Tuple.Create("Overview", new[] { Tuple.Create(tDash, "Dashboard"), Tuple.Create(tPc, "My PC") }),
                 Tuple.Create("Speed up", new[] { Tuple.Create(tStart, "Startup apps"), Tuple.Create(tRun, "Running apps"), Tuple.Create(tUn, "Uninstall programs"), Tuple.Create(tNet, "Internet speed") }),
+                Tuple.Create("Fix problems", new[] { Tuple.Create(Check("Wi-Fi & printer"), "Wi-Fi & printer") }),
                 Tuple.Create("Health checks", new[] { Tuple.Create(tMem, "Memory"), Tuple.Create(tGfx, "Graphics"), Tuple.Create(tBios, "BIOS"), Tuple.Create(Check("Audio"), "Audio"), Tuple.Create(Check("Battery"), "Battery"), Tuple.Create(Check("System"), "Windows system") }),
                 Tuple.Create("Safety", new[] { Tuple.Create(Check("Security & AI safety"), "Security & AI safety") }),
                 Tuple.Create("Reports", new[] { Tuple.Create(tRep, "Report & tips"), Tuple.Create(tSet, "Settings") }) };
@@ -2214,6 +2311,37 @@ namespace PCCare
             try { Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -NoExit -Command " + command) { Verb = "runas", UseShellExecute = true }); }
             catch { MessageBox.Show("It was not started (administrator permission was not given).", "PC Care"); }
         }
+        void FindPrinter()
+        {
+            List<string> found = null;
+            Busy(delegate { found = Checks.ScanPrinters(); });
+            if (found == null || found.Count == 0)
+            {
+                MessageBox.Show("No printer answered on your Wi-Fi.\n\nOn the printer, check it is switched on and connected to the same Wi-Fi as this computer (printer menu > Network > WLAN). Most printers use 2.4 GHz only. Run the printer's Wi-Fi Setup Wizard if needed, then press 'Find my printer' again.", "PC Care", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string ip = found[0].Split('|')[0];
+            string list = string.Join("\n", found.Select(x => "  " + x.Replace("|", "  ")));
+            string target = null; bool targetOffline = false;
+            try
+            {
+                using (var s = new System.Management.ManagementObjectSearcher("SELECT Name, PortName, DriverName, WorkOffline, ExtendedPrinterStatus, DetectedErrorState FROM Win32_Printer"))
+                    foreach (System.Management.ManagementBaseObject o in s.Get())
+                    {
+                        string port = Convert.ToString(o["PortName"]), drv = Convert.ToString(o["DriverName"]);
+                        if (!Checks.IsRealPrinter(port, drv) || port.StartsWith("USB", StringComparison.OrdinalIgnoreCase)) continue;
+                        bool off = Convert.ToString(o["ExtendedPrinterStatus"]) == "7" || Convert.ToString(o["DetectedErrorState"]) == "9" || Convert.ToString(o["WorkOffline"]) == "True";
+                        if (target == null || (off && !targetOffline)) { target = Convert.ToString(o["Name"]); targetOffline = off; }
+                    }
+            }
+            catch { }
+            if (target == null) { MessageBox.Show("Printer found:\n" + list + "\n\nAdd it with Printers > Add device.", "PC Care"); Open("ms-settings:printers"); return; }
+            if (MessageBox.Show("Printer found on your Wi-Fi:\n" + list + "\n\nLink '" + target + "' to " + ip + " ?\n\nThis replaces its automatic link with a fixed network address, so it stops showing Offline. Windows asks for administrator permission. Nothing else changes.", "PC Care", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            string pn = target.Replace("'", "''");
+            string cmd = "$n='IP_" + ip + "'; if (-not (Get-PrinterPort -Name $n -EA SilentlyContinue)) { Add-PrinterPort -Name $n -PrinterHostAddress '" + ip + "' }; Set-Printer -Name '" + pn + "' -PortName $n; 'Done - the printer is now linked to " + ip + ". You can close this window and print.'";
+            try { Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -NoExit -Command \"" + cmd.Replace("\"", "\\\"") + "\"") { Verb = "runas", UseShellExecute = true }); }
+            catch { MessageBox.Show("Not changed (administrator permission was not given).", "PC Care"); }
+        }
         void BuildExtraChecks()
         {
             BuildCheckTab("Audio", "Sound", Checks.Audio,
@@ -2246,6 +2374,14 @@ namespace PCCare
                 Btn("Camera && mic privacy", delegate { Open("ms-settings:privacy-webcam"); }),
                 Btn("Check a website", delegate { MessageBox.Show("Google's Safe Browsing check opens in your browser. Paste the web address you are unsure about to see if it is known to be dangerous.", "PC Care"); Open("https://transparencyreport.google.com/safe-browsing/search"); }),
                 Btn("Was my email leaked?", delegate { MessageBox.Show("'Have I Been Pwned' opens in your browser. Type your email address to see if it appeared in a known data breach. If it did, change that password and turn on 2-step verification.", "PC Care"); Open("https://haveibeenpwned.com/"); }));
+            BuildCheckTab("Wi-Fi & printer", "Wi-Fi and printing", Checks.NetFix,
+                Btn("Find my printer", delegate { FindPrinter(); }),
+                Btn("Fix Wi-Fi connection", delegate { RunAdmin("This refreshes your Wi-Fi connection: it clears old internet address records and asks the router for a fresh address. Wi-Fi drops for a few seconds. Nothing is deleted.", "ipconfig /flushdns; ipconfig /release; ipconfig /renew; 'Done - the Wi-Fi connection was refreshed. You can close this window.'"); }),
+                Btn("Fix printing (restart)", delegate { RunAdmin("This restarts the Windows printing service, which clears most \"stuck\" print jobs and offline errors. Documents waiting to print are kept.", "Restart-Service Spooler -Force; 'Done - the printing service was restarted. You can close this window.'"); }),
+                Btn("Printers", delegate { Open("ms-settings:printers"); }),
+                Btn("Wi-Fi settings", delegate { Open("ms-settings:network-wifi"); }),
+                Btn("Network reset", delegate { MessageBox.Show("Last resort only. Network reset removes and reinstalls the network adapters and forgets saved Wi-Fi passwords; the computer then restarts. Use it only if 'Fix Wi-Fi connection' did not help.", "PC Care"); Open("ms-settings:network-advancedsettings"); }),
+                Btn("Troubleshooters", delegate { Open("ms-settings:troubleshoot"); }));
             BuildCheckTab("System", "Windows", delegate { return Checks.SystemCheck(live); },
                 Btn("Repair Windows files", delegate { RunAdmin("This checks Windows' own files and repairs damaged ones (SFC, then DISM). It takes 15-30 minutes; you can keep working.", "sfc /scannow; DISM /Online /Cleanup-Image /RestoreHealth; 'Finished. Restart the computer if anything was repaired. You can close this window.'"); }),
                 Btn("Check disk", delegate { RunAdmin("This checks the C: drive for file-system errors while Windows runs (read-only scan, a few minutes).", "chkdsk C: /scan; 'Finished. You can close this window.'"); }),
