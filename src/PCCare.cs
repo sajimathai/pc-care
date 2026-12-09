@@ -1219,14 +1219,17 @@ namespace PCCare
             }
             if (pre == null) return found;
             var pings = new List<Tuple<string, System.Threading.Tasks.Task<PingReply>>>();
-            for (int i = 1; i < 255; i++) { string a = pre + i; pings.Add(Tuple.Create(a, new Ping().SendPingAsync(a, 900))); }
-            try { System.Threading.Tasks.Task.WaitAll(pings.Select(x => (System.Threading.Tasks.Task)x.Item2).ToArray(), 6000); } catch { }
-            foreach (var x in pings)
+            for (int i = 1; i < 255; i++) { string a = pre + i; pings.Add(Tuple.Create(a, new Ping().SendPingAsync(a, 1500))); }
+            try { System.Threading.Tasks.Task.WaitAll(pings.Select(x => (System.Threading.Tasks.Task)x.Item2).ToArray(), 8000); } catch { }
+            var cands = pings.Where(x => x.Item2.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && x.Item2.Result.Status == IPStatus.Success).Select(x => x.Item1).ToList();
+            // sleeping printers answer slowly: also try addresses Windows already knows about
+            foreach (var o in Wmi("SELECT HostAddress FROM Win32_TCPIPPrinterPort")) { try { foreach (var a in Dns.GetHostAddresses(S(o, "HostAddress"))) if (a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) cands.Add(a.ToString()); } catch { } }
+            foreach (var o in Wmi("SELECT IPAddress, State FROM MSFT_NetNeighbor WHERE AddressFamily=2", @"root\StandardCimv2")) { string st = S(o, "State"); if (st != "0" && st != "6") cands.Add(S(o, "IPAddress")); }
+            foreach (string a in cands.Where(x => x.StartsWith(pre)).Distinct())
             {
-                if (x.Item2.Status != System.Threading.Tasks.TaskStatus.RanToCompletion || x.Item2.Result.Status != IPStatus.Success) continue;
-                if (!Tcp(x.Item1, 9100, 600)) continue;
-                string hn = ""; try { hn = Dns.GetHostEntry(x.Item1).HostName; } catch { }
-                found.Add(x.Item1 + "|" + hn);
+                if (!Tcp(a, 9100, 1500)) continue;
+                string hn = ""; try { hn = Dns.GetHostEntry(a).HostName; } catch { }
+                found.Add(a + "|" + hn);
             }
             return found;
         }
