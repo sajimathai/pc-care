@@ -63,3 +63,16 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/PC-Care.zip
+
+      # Until SignPath is configured: publish the unsigned build as a pre-release,
+      # so the app can be shared now (SignPath also asks for an existing public release).
+      - name: Publish unsigned pre-release
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID == ''
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/PC-Care.zip
+          prerelease: true
+          body: |
+            Unsigned build of PC Care, made by GitHub Actions from this repository's source.
+            Windows SmartScreen may say "Windows protected your PC": choose More info > Run anyway.
+            If Smart App Control blocks it, wait for the signed release (SignPath approval pending).
