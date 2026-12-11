@@ -26,8 +26,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("PC Care")]
 [assembly: AssemblyProduct("PC Care")]
 [assembly: AssemblyCopyright("2026")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace PCCare
 {
@@ -519,13 +519,107 @@ namespace PCCare
     }
 
     // ================================================================ network test
+    // ---------- Internet monitor: a quiet test every 30 minutes. Only reads and tests - never changes network settings.
+    class MonResult { public DateTime Time; public string Connection = "None", Network = "", Result = ""; public double? Down; public int? RouterMs, GoogleMs, DnsMs; }
+    static class Monitor
+    {
+        public static string MonCsv { get { return Path.Combine(App.DataDir, "internet-monitor.csv"); } }
+        public static string AlertCsv { get { return Path.Combine(App.DataDir, "alerts.csv"); } }
+        [DllImport("dnsapi.dll", EntryPoint = "DnsQuery_W", CharSet = CharSet.Unicode)] static extern int DnsQuery(string name, ushort type, uint options, IntPtr extra, out IntPtr results, IntPtr reserved);
+        [DllImport("dnsapi.dll")] static extern void DnsRecordListFree(IntPtr list, int freeType);
+        static int? AvgPing(string host)
+        {
+            List<long> l = new List<long>();
+            try { using (Ping p = new Ping()) for (int i = 0; i < 3; i++) { PingReply r = p.Send(host, 2000); if (r.Status == IPStatus.Success) l.Add(r.RoundtripTime); } } catch { }
+            return l.Count > 0 ? (int?)(int)l.Average() : null;
+        }
+        public static MonResult Run()
+        {
+            MonResult r = new MonResult { Time = DateTime.Now };
+            foreach (NetworkInterface n in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (n.OperationalStatus != OperationalStatus.Up || n.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                var gw = n.GetIPProperties().GatewayAddresses.FirstOrDefault(g => g.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any));
+                if (gw == null) continue;
+                r.Connection = n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 || Regex.IsMatch(n.Description + " " + n.Name, "Wi-?Fi|Wireless|WLAN|802\\.11", RegexOptions.IgnoreCase) ? "Wi-Fi" : "Ethernet";
+                try
+                {
+                    using (var q = new System.Management.ManagementObjectSearcher(@"root\StandardCimv2", "SELECT Name, InterfaceAlias FROM MSFT_NetConnectionProfile"))
+                        foreach (System.Management.ManagementBaseObject o in q.Get()) if (Convert.ToString(o["InterfaceAlias"]) == n.Name) r.Network = Convert.ToString(o["Name"]);
+                }
+                catch { }
+                r.RouterMs = AvgPing(gw.Address.ToString());
+                break;
+            }
+            r.GoogleMs = AvgPing("8.8.8.8");
+            List<double> d = new List<double>();
+            foreach (string h in new[] { "www.wikipedia.org", "www.bbc.com", "www.amazon.com" })
+            {
+                IntPtr res; Stopwatch sw = Stopwatch.StartNew();
+                try { if (DnsQuery(h, 1, 0x8 /* bypass cache */, IntPtr.Zero, out res, IntPtr.Zero) == 0) { d.Add(sw.Elapsed.TotalMilliseconds); DnsRecordListFree(res, 1); } } catch { }
+            }
+            if (d.Count > 0) r.DnsMs = (int)d.Average();
+            try { double? m = NetTest.Mbps(NetTest.Run("-s -o NUL --max-time 60 -w \"%{size_download} %{time_total}\" \"https://speed.cloudflare.com/__down?bytes=25000000\"", 70000)); if (m.HasValue && m.Value > 0.05) r.Down = m; } catch { }
+            return r;
+        }
+        static string N(object v) { return v == null ? "" : Convert.ToString(v, App.Inv); }
+        static string Q(string v) { return "\"" + (v ?? "").Replace("\"", "'") + "\""; }
+        public static void Save(MonResult r)
+        {
+            Directory.CreateDirectory(App.DataDir);
+            bool head = !File.Exists(MonCsv);
+            using (StreamWriter w = new StreamWriter(MonCsv, true, Encoding.UTF8))
+            {
+                if (head) w.WriteLine("Time,Connection,Network,DownMbps,RouterMs,GoogleMs,DnsMs,Result");
+                w.WriteLine(string.Join(",", r.Time.ToString("s"), Q(r.Connection), Q(r.Network), N(r.Down), N(r.RouterMs), N(r.GoogleMs), N(r.DnsMs), Q(r.Result)));
+            }
+        }
+        static List<string> SplitCsv(string line)
+        {
+            List<string> c = new List<string>(); StringBuilder b = new StringBuilder(); bool q = false;
+            foreach (char ch in line) { if (ch == '"') q = !q; else if (ch == ',' && !q) { c.Add(b.ToString()); b.Clear(); } else b.Append(ch); }
+            c.Add(b.ToString()); return c;
+        }
+        public static List<MonResult> Load(int days)
+        {
+            List<MonResult> l = new List<MonResult>(); DateTime since = DateTime.Now.AddDays(-days);
+            if (!File.Exists(MonCsv)) return l;
+            foreach (string line in File.ReadAllLines(MonCsv).Skip(1))
+            {
+                List<string> c = SplitCsv(line); if (c.Count < 8) continue;
+                DateTime t; if (!DateTime.TryParse(c[0], App.Inv, DateTimeStyles.None, out t) || t < since) continue;
+                double dd; int i;
+                MonResult r = new MonResult { Time = t, Connection = c[1], Network = c[2], Result = c[7] };
+                if (double.TryParse(c[3], NumberStyles.Float, App.Inv, out dd)) r.Down = dd;
+                if (int.TryParse(c[4], out i)) r.RouterMs = i; if (int.TryParse(c[5], out i)) r.GoogleMs = i; if (int.TryParse(c[6], out i)) r.DnsMs = i;
+                l.Add(r);
+            }
+            return l;
+        }
+        public static void Alert(string area, string message)
+        {
+            try
+            {
+                Directory.CreateDirectory(App.DataDir);
+                bool head = !File.Exists(AlertCsv);
+                using (StreamWriter w = new StreamWriter(AlertCsv, true, Encoding.UTF8)) { if (head) w.WriteLine("Time,Area,Message"); w.WriteLine(DateTime.Now.ToString("s") + "," + Q(area) + "," + Q(message)); }
+            }
+            catch { }
+        }
+        public static List<string[]> Alerts(int max)
+        {
+            if (!File.Exists(AlertCsv)) return new List<string[]>();
+            return File.ReadAllLines(AlertCsv).Skip(1).Select(x => SplitCsv(x).ToArray()).Where(x => x.Length >= 3).Reverse().Take(max).ToList();
+        }
+    }
+
     class NetResult { public DateTime Time; public double? Down, Up; public int? Ping, Dns, Site; public string Servers = "", Link = ""; }
 
     static class NetTest
     {
         static string Curl { get { return Path.Combine(Environment.SystemDirectory, "curl.exe"); } }
 
-        static string Run(string args, int timeoutMs)
+        public static string Run(string args, int timeoutMs)
         {
             ProcessStartInfo psi = new ProcessStartInfo(Curl, args) { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
             using (Process p = Process.Start(psi))
@@ -535,7 +629,7 @@ namespace PCCare
                 return o.Trim();
             }
         }
-        static double? Mbps(string output)
+        public static double? Mbps(string output)
         {
             string[] x = output.Split(' ');
             double size, t;
@@ -804,6 +898,20 @@ namespace PCCare
             foreach (AppInfo a in apps) h.Append("<tr><td>" + E(a.Name) + "</td><td>" + E(a.Desc) + "</td><td>" + a.MB + " MB</td></tr>");
             h.Append("</table><h2>Startup apps</h2><table><tr><th>App</th><th>Starts with Windows</th><th>Running now</th></tr>");
             foreach (StartupItem s in st) h.Append("<tr><td>" + E(s.Name) + "</td><td>" + (s.Enabled ? "On" : "<span class='muted'>Off</span>") + "</td><td>" + (s.Running ? "Yes" : "") + "</td></tr>");
+            // internet monitor (7 days) and warnings, from the logs
+            var mon = Monitor.Load(7);
+            if (mon.Count > 0)
+            {
+                var okm = mon.Where(x => x.Down.HasValue).ToList();
+                h.Append("</table><h2>Internet monitor (last 7 days)</h2><p class='muted'>" + mon.Count + " tests, " + mon.Count(x => x.Result != "OK") + " with a problem" +
+                    (okm.Count > 0 ? "; average " + Math.Round(okm.Average(x => x.Down.Value), 1).ToString(App.Inv) + " Mbps, slowest " + okm.Min(x => x.Down.Value).ToString(App.Inv) + " Mbps" : "") + ".</p><table><tr><th>When</th><th>Connection</th><th>Down Mbps</th><th>Router ms</th><th>Google ms</th><th>Look-up ms</th><th>Result</th></tr>");
+                foreach (MonResult mr in Enumerable.Reverse(mon).Take(20))
+                    h.Append("<tr><td>" + mr.Time.ToString("ddd d MMM HH:mm", App.Inv) + "</td><td>" + E(mr.Connection) + "</td><td>" + (mr.Down.HasValue ? mr.Down.Value.ToString(App.Inv) : "-") + "</td><td>" + mr.RouterMs + "</td><td>" + mr.GoogleMs + "</td><td>" + mr.DnsMs + "</td><td>" + E(mr.Result) + "</td></tr>");
+            }
+            h.Append("</table><h2>Warnings (latest)</h2><table><tr><th>When</th><th>Area</th><th>What happened</th></tr>");
+            var al = Monitor.Alerts(30);
+            if (al.Count == 0) h.Append("<tr><td colspan='3' class='muted'>No warnings yet.</td></tr>");
+            foreach (string[] a in al) h.Append("<tr><td>" + E(a[0].Replace("T", " ")) + "</td><td>" + E(a[1]) + "</td><td>" + E(a[2]) + "</td></tr>");
             h.Append("</table><h2>Internet tests</h2><table><tr><th>When</th><th>Down Mbps</th><th>Up Mbps</th><th>Ping ms</th><th>Lookup ms</th><th>Website reply ms</th></tr>");
             if (nets.Count == 0) h.Append("<tr><td colspan='6' class='muted'>No tests yet - use the Network tab.</td></tr>");
             foreach (NetResult n in Enumerable.Reverse(nets).Take(10))
@@ -1552,7 +1660,9 @@ namespace PCCare
     class Settings
     {
         public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        public bool AutoFree = true, AutoClose = false, StartWithWindows = false, KeepRunning = true;
+        public bool AutoFree = true, AutoClose = false, StartWithWindows = true, KeepRunning = true, NetMonitor = true, PerfAlerts = true, FirstRun = true;
+        public int NetMinMbps = 30;
+        public string EthernetTip = "Cable connection is slow. Unplug both Netgear powerline adapters for 30 seconds, then plug them back in.";
         public int RamThreshold = 85, IdleMinutes = 30;
         public List<string> AutoCloseApps = new List<string>();
         static string FilePath { get { return Path.Combine(App.DataDir, "settings.ini"); } }
@@ -1563,6 +1673,7 @@ namespace PCCare
             try
             {
                 if (!File.Exists(FilePath)) return s;
+                s.FirstRun = false;
                 foreach (string line in File.ReadAllLines(FilePath))
                 {
                     int i = line.IndexOf('='); if (i <= 0) continue;
@@ -1573,6 +1684,10 @@ namespace PCCare
                         case "AutoClose": s.AutoClose = v == "1"; break;
                         case "StartWithWindows": s.StartWithWindows = v == "1"; break;
                         case "KeepRunning": s.KeepRunning = v == "1"; break;
+                        case "NetMonitor": s.NetMonitor = v == "1"; break;
+                        case "PerfAlerts": s.PerfAlerts = v == "1"; break;
+                        case "NetMinMbps": if (int.TryParse(v, out n)) s.NetMinMbps = Math.Max(1, Math.Min(1000, n)); break;
+                        case "EthernetTip": if (v != "") s.EthernetTip = v; break;
                         case "RamThreshold": if (int.TryParse(v, out n)) s.RamThreshold = Math.Max(50, Math.Min(98, n)); break;
                         case "IdleMinutes": if (int.TryParse(v, out n)) s.IdleMinutes = Math.Max(5, Math.Min(480, n)); break;
                         case "AutoCloseApps": s.AutoCloseApps = v.Split(',').Select(x => x.Trim()).Where(x => x != "").Distinct(StringComparer.OrdinalIgnoreCase).ToList(); break;
@@ -1588,7 +1703,8 @@ namespace PCCare
             Directory.CreateDirectory(App.DataDir);
             File.WriteAllLines(FilePath, new[] {
                 "AutoFree=" + (AutoFree ? 1 : 0), "RamThreshold=" + RamThreshold, "AutoClose=" + (AutoClose ? 1 : 0), "IdleMinutes=" + IdleMinutes,
-                "AutoCloseApps=" + string.Join(",", AutoCloseApps), "StartWithWindows=" + (StartWithWindows ? 1 : 0), "KeepRunning=" + (KeepRunning ? 1 : 0) });
+                "AutoCloseApps=" + string.Join(",", AutoCloseApps), "StartWithWindows=" + (StartWithWindows ? 1 : 0), "KeepRunning=" + (KeepRunning ? 1 : 0),
+                "NetMonitor=" + (NetMonitor ? 1 : 0), "NetMinMbps=" + NetMinMbps, "PerfAlerts=" + (PerfAlerts ? 1 : 0), "EthernetTip=" + EthernetTip.Replace("\n", " ") });
         }
 
         // Start with Windows = a normal "Run" entry for this user, starting quietly near the clock
@@ -1646,7 +1762,8 @@ namespace PCCare
         bool startHidden, reallyExit, hideTipShown;
         NotifyIcon tray;
         Label lblAuto;
-        CheckBox chkAutoFree, chkAutoClose, chkStartWin, chkKeep;
+        CheckBox chkAutoFree, chkAutoClose, chkStartWin, chkKeep, chkMonSet, chkPerf, chkMon;
+        NumericUpDown numMbps;
         NumericUpDown numRam, numIdle;
         ListBox lbAuto;
         TabPage tSet;
@@ -1656,7 +1773,7 @@ namespace PCCare
         readonly float S;
         readonly string startTab;
         TabControl tabs;
-        TabPage tDash, tStart, tRun, tUn, tNet, tRep;
+        TabPage tDash, tStart, tRun, tUn, tNet, tRep, tMon;
         Label lblStatus, lblNet, lblDisk, lblTop, lblNetRes;
         readonly Dictionary<string, ProgressBar> bars = new Dictionary<string, ProgressBar>();
         readonly Dictionary<string, Label> vals = new Dictionary<string, Label>();
@@ -1688,11 +1805,12 @@ namespace PCCare
 
             // pages live in a TabControl with hidden headers; the grouped side menu chooses them
             tabs = new TabControl { Dock = DockStyle.Fill, Appearance = TabAppearance.FlatButtons, ItemSize = new Size(0, 1), SizeMode = TabSizeMode.Fixed };
-            BuildDashboard(); BuildPc(); BuildStartup(); BuildRunning(); BuildMemory(); BuildGraphics(); BuildBios(); BuildExtraChecks(); BuildUninstall(); BuildNetwork(); BuildReport(); BuildSettings();
+            BuildDashboard(); BuildPc(); BuildStartup(); BuildRunning(); BuildMemory(); BuildGraphics(); BuildBios(); BuildExtraChecks(); BuildUninstall(); BuildNetwork(); BuildMonitor(); BuildReport(); BuildSettings();
             BuildMenu();
             tabs.SelectedIndexChanged += OnTabChanged;
             tabs.SelectedIndexChanged += delegate { UpdateMenu(); };
             BuildTray();
+            if (set.FirstRun) { try { set.Save(); } catch { } }
             set.ApplyStartup();
 
             live.Update(); live.UpdateGpu(); live.UpdateDisk();
@@ -1711,7 +1829,7 @@ namespace PCCare
         {
             var groups = new List<Tuple<string, Tuple<TabPage, string>[]>> {
                 Tuple.Create("Overview", new[] { Tuple.Create(tDash, "Dashboard"), Tuple.Create(tPc, "My PC") }),
-                Tuple.Create("Speed up", new[] { Tuple.Create(tStart, "Startup apps"), Tuple.Create(tRun, "Running apps"), Tuple.Create(tUn, "Uninstall programs"), Tuple.Create(tNet, "Internet speed") }),
+                Tuple.Create("Speed up", new[] { Tuple.Create(tStart, "Startup apps"), Tuple.Create(tRun, "Running apps"), Tuple.Create(tUn, "Uninstall programs"), Tuple.Create(tNet, "Internet speed"), Tuple.Create(tMon, "Internet monitor") }),
                 Tuple.Create("Fix problems", new[] { Tuple.Create(Check("Wi-Fi & printer"), "Wi-Fi & printer") }),
                 Tuple.Create("Health checks", new[] { Tuple.Create(tMem, "Memory"), Tuple.Create(tGfx, "Graphics"), Tuple.Create(tBios, "BIOS"), Tuple.Create(Check("Audio"), "Audio"), Tuple.Create(Check("Battery"), "Battery"), Tuple.Create(Check("System"), "Windows system") }),
                 Tuple.Create("Safety", new[] { Tuple.Create(Check("Security & AI safety"), "Security & AI safety") }),
@@ -1838,6 +1956,7 @@ namespace PCCare
             if (needFree) lastAutoFree = DateTime.Now;
             foreach (string a in toClose) unused.Remove(a);
             ReportFree(r, "Last automatic clean-up");
+            Monitor.Alert("Memory", lblAuto.Text);
             if (r.FreedMB >= 200 || r.Closed != "") tray.ShowBalloonTip(4000, "PC Care", lblAuto.Text, ToolTipIcon.Info);
         }
 
@@ -1860,17 +1979,22 @@ namespace PCCare
             chkKeep = new CheckBox { Text = "When I close the window, keep PC Care running near the clock", Checked = set.KeepRunning, AutoSize = true };
             t.Controls.Add(chkStartWin, 0, 3); t.SetColumnSpan(chkStartWin, 3);
             t.Controls.Add(chkKeep, 0, 4); t.SetColumnSpan(chkKeep, 3);
+            chkMonSet = new CheckBox { Text = "Monitor my internet every 30 minutes and warn me when it is slow (below", Checked = set.NetMonitor, AutoSize = true, Anchor = AnchorStyles.Left };
+            numMbps = new NumericUpDown { Minimum = 1, Maximum = 1000, Value = set.NetMinMbps, Width = (int)(70 * S) };
+            t.Controls.Add(chkMonSet, 0, 5); t.Controls.Add(numMbps, 1, 5); t.Controls.Add(lab("Mbps)"), 2, 5);
+            chkPerf = new CheckBox { Text = "Warn me when the processor, memory or disk space stay in trouble", Checked = set.PerfAlerts, AutoSize = true };
+            t.Controls.Add(chkPerf, 0, 6); t.SetColumnSpan(chkPerf, 3);
             Label h2 = new Label { Text = "My auto-close list (add apps from the Running apps tab):", Font = bold, AutoSize = true, Margin = new Padding(0, (int)(16 * S), 0, (int)(4 * S)) };
-            t.Controls.Add(h2, 0, 5); t.SetColumnSpan(h2, 3);
+            t.Controls.Add(h2, 0, 7); t.SetColumnSpan(h2, 3);
             lbAuto = new ListBox { Width = (int)(340 * S), Height = (int)(150 * S) };
-            t.Controls.Add(lbAuto, 0, 6);
+            t.Controls.Add(lbAuto, 0, 8);
             Label note = new Label { AutoSize = true, MaximumSize = new Size((int)(480 * S), 0), Margin = new Padding((int)(14 * S), 0, 0, 0),
                 Text = "Only apps you put in this list are ever closed automatically. Windows and security programs are never closed. An app with unsaved work asks you before it closes.\n\nTime counts only while you are using the computer, so nothing is closed while you are away." };
-            t.Controls.Add(note, 1, 6); t.SetColumnSpan(note, 2);
+            t.Controls.Add(note, 1, 8); t.SetColumnSpan(note, 2);
             FlowLayoutPanel b = new FlowLayoutPanel { AutoSize = true, Margin = new Padding(0, (int)(8 * S), 0, 0) };
             b.Controls.Add(Btn("Remove selected", delegate { if (lbAuto.SelectedItem != null) { set.AutoCloseApps.Remove((string)lbAuto.SelectedItem); set.Save(); LoadAutoList(); } }));
             Button save = Btn("Save settings", OnSaveSettings); save.Font = bold; b.Controls.Add(save);
-            t.Controls.Add(b, 0, 7); t.SetColumnSpan(b, 3);
+            t.Controls.Add(b, 0, 9); t.SetColumnSpan(b, 3);
             tSet.Controls.Add(t);
             LoadAutoList();
         }
@@ -1880,6 +2004,7 @@ namespace PCCare
             set.AutoFree = chkAutoFree.Checked; set.RamThreshold = (int)numRam.Value;
             set.AutoClose = chkAutoClose.Checked; set.IdleMinutes = (int)numIdle.Value;
             set.StartWithWindows = chkStartWin.Checked; set.KeepRunning = chkKeep.Checked;
+            set.NetMonitor = chkMonSet.Checked; set.NetMinMbps = (int)numMbps.Value; set.PerfAlerts = chkPerf.Checked; chkMon.Checked = set.NetMonitor;
             try { set.Save(); set.ApplyStartup(); MessageBox.Show("Settings saved.", "PC Care"); }
             catch (Exception ex) { MessageBox.Show("Could not save settings: " + ex.Message, "PC Care"); }
         }
@@ -1998,6 +2123,8 @@ namespace PCCare
                     foreach (string k in unused.Keys.ToList()) { if (k.Equals(fg, StringComparison.OrdinalIgnoreCase)) unused[k] = 0; else if (active) unused[k] += 2; }
                 }
                 if (tick % 30 == 5) AutoGuard();
+                if (tick % 30 == 10) PerfWatch();
+                if (set.NetMonitor && !monWorker.IsBusy && (DateTime.Now - lastMon).TotalMinutes >= 30) StartMon();
                 if (tick % 150 == 20) AddMemSample();
                 if (tick % 900 == 45) MemWatch();
                 tray.Text = "PC Care - memory " + live.Ram + "%";
@@ -2485,6 +2612,128 @@ namespace PCCare
             LoadNet();
         }
 
+        // ---------- Internet monitor page
+        ListView lvMon; Label lblMonLast; Button btnMonNow; BackgroundWorker monWorker;
+        DateTime lastMon = DateTime.Now.AddMinutes(-28), monAlertAt = DateTime.MinValue;
+        void BuildMonitor()
+        {
+            tMon = NewTab("Internet monitor");
+            lvMon = NewList("When", 150, "Connection", 170, "Down Mbps", 90, "Router ms", 80, "Google ms", 85, "Look-up ms", 85, "Result", 330);
+            TableLayoutPanel top = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding((int)(4 * S)) };
+            top.Controls.Add(new Label { AutoSize = true, MaximumSize = new Size((int)(900 * S), 0), Text = "Every 30 minutes PC Care quietly tests your internet: download speed (25 MB), the router, Google (8.8.8.8) and website name look-up, and notes whether you are on a cable (Ethernet) or Wi-Fi. It warns you near the clock when the internet is slow. It only reads and tests - it never changes your network settings." });
+            chkMon = new CheckBox { Text = "Monitor my internet every 30 minutes and warn me when it is slow", Checked = set.NetMonitor, AutoSize = true, Margin = new Padding(0, (int)(8 * S), 0, 0) };
+            chkMon.CheckedChanged += delegate { if (set.NetMonitor != chkMon.Checked) { set.NetMonitor = chkMon.Checked; if (chkMonSet != null) chkMonSet.Checked = chkMon.Checked; try { set.Save(); } catch { } LoadMon(); } };
+            top.Controls.Add(chkMon);
+            lblMonLast = new Label { AutoSize = true, Font = big, Margin = new Padding(0, (int)(8 * S), 0, (int)(10 * S)) };
+            top.Controls.Add(lblMonLast);
+            btnMonNow = Btn("Test now", delegate { StartMon(); });
+            FlowLayoutPanel bar = BottomBar(btnMonNow,
+                Btn("Open log files", delegate { Process.Start("explorer.exe", "\"" + App.DataDir + "\""); }),
+                Btn("Warnings history", delegate
+                {
+                    var a = Monitor.Alerts(40);
+                    MessageBox.Show(a.Count == 0 ? "No warnings yet." : string.Join("\n", a.Select(x => { DateTime t; return (DateTime.TryParse(x[0], App.Inv, DateTimeStyles.None, out t) ? t.ToString("ddd d MMM HH:mm", App.Inv) : x[0]) + "  [" + x[1] + "]  " + x[2]; })), "PC Care - recent warnings");
+                }));
+            Layout3(tMon, lvMon, top, bar);
+            monWorker = new BackgroundWorker();
+            monWorker.DoWork += (s, e) => { e.Result = Monitor.Run(); };
+            monWorker.RunWorkerCompleted += OnMonDone;
+            var last = Monitor.Load(1).LastOrDefault(); if (last != null) lastMon = last.Time;
+        }
+        void StartMon()
+        {
+            if (monWorker.IsBusy) return;
+            lastMon = DateTime.Now; btnMonNow.Enabled = false;
+            lblMonLast.Text = "Testing your internet... (about 30 seconds)"; lblMonLast.ForeColor = Grey;
+            monWorker.RunWorkerAsync();
+        }
+        void LoadMon()
+        {
+            List<MonResult> rows = Monitor.Load(7);
+            lvMon.BeginUpdate(); lvMon.Items.Clear();
+            foreach (MonResult n in Enumerable.Reverse(rows).Take(200))
+            {
+                ListViewItem it = new ListViewItem(new[] { n.Time.ToString("ddd d MMM HH:mm", App.Inv), n.Connection + (n.Network != "" ? " (" + n.Network + ")" : ""), n.Down.HasValue ? n.Down.Value.ToString(App.Inv) : "", n.RouterMs.HasValue ? n.RouterMs.ToString() : "", n.GoogleMs.HasValue ? n.GoogleMs.ToString() : "", n.DnsMs.HasValue ? n.DnsMs.ToString() : "", n.Result });
+                if (n.Result != "OK") it.ForeColor = Red;
+                lvMon.Items.Add(it);
+            }
+            lvMon.EndUpdate();
+            if (monWorker.IsBusy) return;
+            if (rows.Count == 0) { lblMonLast.Text = set.NetMonitor ? "No tests yet - the first one runs in a few minutes, or press Test now." : "Monitoring is off. Tick the box above, or press Test now."; lblMonLast.ForeColor = Grey; return; }
+            MonResult lastRow = rows[rows.Count - 1];
+            var ok = rows.Where(x => x.Down.HasValue).ToList();
+            string avg = ok.Count > 0 ? Math.Round(ok.Average(x => x.Down.Value), 1).ToString(App.Inv) : "-";
+            lblMonLast.Text = "Last test " + lastRow.Time.ToString("HH:mm", App.Inv) + ": " + (lastRow.Down.HasValue ? lastRow.Down.Value.ToString(App.Inv) + " Mbps" : "no internet") + " on " + lastRow.Connection + " - " + lastRow.Result +
+                "\n7-day average " + avg + " Mbps   |   " + rows.Count + " tests, " + rows.Count(x => x.Result != "OK") + " with a problem";
+            lblMonLast.ForeColor = lastRow.Result == "OK" ? Green : Red;
+        }
+        void OnMonDone(object sender, RunWorkerCompletedEventArgs e)
+        {
+            btnMonNow.Enabled = true;
+            if (e.Error != null || e.Result == null) { lblMonLast.Text = "Test failed: " + (e.Error != null ? e.Error.Message : "no result"); return; }
+            MonResult r = (MonResult)e.Result;
+            var hist = Monitor.Load(7).Where(x => x.Down.HasValue).ToList();
+            double? avg = hist.Count >= 3 ? (double?)hist.Average(x => x.Down.Value) : null;
+            List<string> issues = new List<string>(); bool speedIssue = false;
+            if (!r.Down.HasValue) { issues.Add(r.Connection == "None" ? "No network connection" : "Internet not working (download failed)"); speedIssue = true; }
+            else if (r.Down.Value < set.NetMinMbps) { issues.Add("Slow: " + r.Down.Value.ToString(App.Inv) + " Mbps (below " + set.NetMinMbps + ")"); speedIssue = true; }
+            else if (avg.HasValue && r.Down.Value < avg.Value / 2) { issues.Add("Slow: " + r.Down.Value.ToString(App.Inv) + " Mbps (under half the 7-day average of " + Math.Round(avg.Value) + ")"); speedIssue = true; }
+            if (r.DnsMs.HasValue && r.DnsMs.Value > 500) issues.Add("Website look-up slow: " + r.DnsMs + " ms");
+            r.Result = issues.Count > 0 ? string.Join("; ", issues) : "OK";
+            try { Monitor.Save(r); } catch { }
+            if (issues.Count > 0)
+            {
+                Monitor.Alert("Internet", r.Connection + ": " + r.Result);
+                if ((DateTime.Now - monAlertAt).TotalHours >= 2)
+                {
+                    monAlertAt = DateTime.Now;
+                    string msg = speedIssue && r.Connection == "Ethernet" ? set.EthernetTip
+                               : speedIssue && r.Connection == "Wi-Fi" ? "Wi-Fi is slow. Move closer to the router, or restart the router (off for 30 seconds, then on)."
+                               : speedIssue ? "Check that you are connected to Wi-Fi or a cable."
+                               : "Websites are slow to look up. Restart the router (off for 30 seconds, then on).";
+                    string text = r.Result + ". " + msg; if (text.Length > 250) text = text.Substring(0, 250);
+                    tray.ShowBalloonTip(10000, "PC Care: internet problem", text, ToolTipIcon.Warning);
+                }
+            }
+            else monAlertAt = DateTime.MinValue;   // warn again as soon as it goes wrong next time
+            LoadMon();
+        }
+
+        // ---------- performance alerts: processor, memory and disk space that stay in trouble
+        int perfCpu, perfRam; DateTime cpuAt = DateTime.MinValue, ramAt = DateTime.MinValue, diskAt = DateTime.MinValue;
+        void PerfWatch()
+        {
+            if (!set.PerfAlerts) return;
+            DateTime now = DateTime.Now;
+            perfCpu = live.Cpu >= 90 ? perfCpu + 1 : 0;
+            perfRam = live.Ram >= 92 ? perfRam + 1 : 0;
+            if (perfCpu >= 5 && (now - cpuAt).TotalHours >= 2)
+            {
+                cpuAt = now; string top = "";
+                try
+                {
+                    using (var q = new System.Management.ManagementObjectSearcher("SELECT Name, PercentProcessorTime FROM Win32_PerfFormattedData_PerfProc_Process"))
+                        top = q.Get().Cast<System.Management.ManagementBaseObject>().Where(o => (string)o["Name"] != "_Total" && (string)o["Name"] != "Idle")
+                               .OrderByDescending(o => Convert.ToUInt64(o["PercentProcessorTime"])).Select(o => Regex.Replace((string)o["Name"], "#\\d+$", "")).FirstOrDefault() ?? "";
+                }
+                catch { }
+                string m = "The processor has been over 90% busy for 5 minutes" + (top != "" ? " (busiest: " + top + ")" : "") + ". Close programs you are not using.";
+                Monitor.Alert("Processor", m); tray.ShowBalloonTip(8000, "PC Care: computer is very busy", m, ToolTipIcon.Warning);
+            }
+            if (perfRam >= 10 && (now - ramAt).TotalHours >= 2)
+            {
+                ramAt = now; var top = Apps.List().FirstOrDefault();
+                string m = "Memory has been over 92% full for 10 minutes" + (top != null ? " (biggest: " + top.Name + ", " + top.MB + " MB)" : "") + ". Close programs or browser tabs you are not using.";
+                Monitor.Alert("Memory", m); tray.ShowBalloonTip(8000, "PC Care: memory is full", m, ToolTipIcon.Warning);
+            }
+            if (tick % 900 < 30 && live.DiskTotalGB > 0 && (double)live.DiskFreeGB / live.DiskTotalGB < 0.1 && (now - diskAt).TotalHours >= 24)
+            {
+                diskAt = now;
+                string m = "Only " + live.DiskFreeGB + " GB of disk space is left. Windows slows down when the disk is nearly full - empty the Recycle Bin and remove large files you do not need.";
+                Monitor.Alert("Disk", m); tray.ShowBalloonTip(8000, "PC Care: disk is nearly full", m, ToolTipIcon.Warning);
+            }
+        }
+
         // ---------- Report & Tips
         void BuildReport()
         {
@@ -2523,6 +2772,7 @@ namespace PCCare
             else if (checkTabs.Any(x => x.Tab == t)) { CheckTab c = checkTabs.First(x => x.Tab == t); Busy(delegate { LoadCheck(c); }); }
             else if (t == tUn && !loadedUn) { lvUn.Items.Clear(); lvUn.Items.Add("Loading the list of installed programs..."); lvUn.Refresh(); Busy(LoadPrograms); }
             else if (t == tNet) LoadNet();
+            else if (t == tMon) LoadMon();
             else if (t == tRep && txtTips.TextLength == 0) Busy(LoadTips);
         }
     }

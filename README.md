@@ -25,7 +25,7 @@ Works on Windows 10 and 11 with the .NET Framework 4.8 that is part of Windows. 
 
 1. Download `PC-Care.zip` from the [latest release](https://github.com/sajimathai/pc-care/releases/latest).
 2. Right-click it, choose **Extract All**, then **Extract**.
-3. Double-click **PCCare-Setup.exe** in the extracted folder.
+3. Double-click **PCCare-Setup.exe** in the extracted folder. If an older PC Care (for example the first PowerShell edition) is found, Setup asks whether to remove it; its saved reports and logs are kept.
 4. Open **PC Care** from the Start menu or the Desktop icon.
 
 To remove it: **Settings > Apps > Installed apps > PC Care > Uninstall**. Your saved reports stay in `%LOCALAPPDATA%\PC Care`.
@@ -46,6 +46,7 @@ This program will not transfer any information to other networked systems unless
 
 - Everything PC Care measures stays on your computer, in `%LOCALAPPDATA%\PC Care`.
 - The **Network** speed test runs only when you press **Run speed test**. It downloads test data from `speed.cloudflare.com` and `ash-speed.hetzner.com`, uploads blank test data to `speed.cloudflare.com`, and opens `google.com`, `youtube.com` and `wikipedia.org` to time how quickly they answer. No personal information is sent.
+- The **Internet monitor** (on by default, can be switched off on its page or in Settings) downloads 25 MB of test data from `speed.cloudflare.com` every 30 minutes (about 1.2 GB a day), pings your router and `8.8.8.8`, and looks up three website names. Results stay in `internet-monitor.csv` on your computer.
 - No accounts, adverts, analytics or tracking.
 
 ## Code signing policy

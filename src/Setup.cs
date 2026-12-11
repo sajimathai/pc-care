@@ -2,7 +2,10 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using Microsoft.Win32;
 using System.Reflection;
 using System.Windows.Forms;
 
@@ -11,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("PC Care")]
 [assembly: AssemblyProduct("PC Care")]
 [assembly: AssemblyCopyright("2026")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace PCCare
 {
@@ -80,6 +83,7 @@ namespace PCCare
                     if (MessageBox.Show("PC Care is open. Close it so it can be updated?", "PC Care Setup", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
                     try { p.CloseMainWindow(); if (!p.WaitForExit(5000)) p.Kill(); p.WaitForExit(3000); } catch { }
                 }
+                if (!RemoveOldVersions()) return;
                 Cursor = Cursors.WaitCursor;
                 // The signed PCCare.exe ships next to this Setup (same zip), so it keeps its signature.
                 string source = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "PCCare.exe");
@@ -105,6 +109,95 @@ namespace PCCare
                 Cursor = Cursors.Default;
                 MessageBox.Show("Setup could not finish:\n\n" + ex.Message + "\n\nIf your antivirus blocked it, allow PC Care in the antivirus and run Setup again.", "PC Care Setup", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+        }
+        // ---------- older copies of PC Care (the first PowerShell edition, or a copy registered elsewhere)
+        class OldCopy { public string Name, Folder, RegKey; public List<string> Shortcuts = new List<string>(); }
+
+        static string LnkTarget(string lnk)
+        {
+            try
+            {
+                dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+                dynamic l = shell.CreateShortcut(lnk);
+                string t = (string)l.TargetPath + " " + (string)l.Arguments;
+                System.Runtime.InteropServices.Marshal.FinalReleaseComObject(l); System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell);
+                return t;
+            }
+            catch { return ""; }
+        }
+
+        static List<OldCopy> FindOldCopies()
+        {
+            var found = new List<OldCopy>();
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            // 1. other "PC Care" entries in Installed apps
+            try
+            {
+                using (RegistryKey u = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall"))
+                    if (u != null)
+                        foreach (string k in u.GetSubKeyNames())
+                        {
+                            if (k.Equals("PCCare", StringComparison.OrdinalIgnoreCase)) continue;   // this edition: it is simply updated
+                            using (RegistryKey e = u.OpenSubKey(k))
+                            {
+                                string dn = e == null ? null : e.GetValue("DisplayName") as string;
+                                if (dn == null || !dn.StartsWith("PC Care", StringComparison.OrdinalIgnoreCase)) continue;
+                                string loc = e.GetValue("InstallLocation") as string;
+                                found.Add(new OldCopy { Name = dn + " " + (e.GetValue("DisplayVersion") as string ?? "") + " (PowerShell edition)", Folder = loc, RegKey = k });
+                            }
+                        }
+            }
+            catch { }
+            // 2. PowerShell-edition folders that were never registered
+            foreach (string dir in new[] { Path.Combine(local, "PCCare"), Path.Combine(profile, "PC Care") })
+                if (File.Exists(Path.Combine(dir, "PCCare.ps1")) && !found.Any(x => string.Equals((x.Folder ?? "").TrimEnd('\\'), dir, StringComparison.OrdinalIgnoreCase)))
+                    found.Add(new OldCopy { Name = "PC Care (PowerShell edition)", Folder = dir });
+            if (found.Count == 0) return found;
+            // shortcuts that start the PowerShell edition
+            foreach (string d in new[] { Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Environment.GetFolderPath(Environment.SpecialFolder.Programs), Environment.GetFolderPath(Environment.SpecialFolder.Startup) })
+                try
+                {
+                    foreach (string lnk in Directory.GetFiles(d, "*.lnk"))
+                        if (LnkTarget(lnk).IndexOf("PCCare.ps1", StringComparison.OrdinalIgnoreCase) >= 0) found[0].Shortcuts.Add(lnk);
+                }
+                catch { }
+            return found;
+        }
+
+        static void StopPowerShellEdition()
+        {
+            try
+            {
+                using (var q = new System.Management.ManagementObjectSearcher("SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='powershell.exe'"))
+                    foreach (System.Management.ManagementBaseObject o in q.Get())
+                        if ((Convert.ToString(o["CommandLine"]) ?? "").IndexOf("PCCare.ps1", StringComparison.OrdinalIgnoreCase) >= 0)
+                            try { Process.GetProcessById(Convert.ToInt32(o["ProcessId"])).Kill(); } catch { }
+            }
+            catch { }
+        }
+
+        // Asks before removing anything. Saved reports and logs are kept. Returns false if the person cancels.
+        bool RemoveOldVersions()
+        {
+            List<OldCopy> old = FindOldCopies();
+            if (old.Count == 0) return true;
+            string list = string.Join("\n", old.Select(o => "  - " + o.Name + (string.IsNullOrEmpty(o.Folder) ? "" : "\n     in " + o.Folder)));
+            DialogResult a = MessageBox.Show("An older PC Care is on this computer:\n\n" + list +
+                "\n\nRemove it now? (Recommended - otherwise two copies start with Windows and both run.)\n\nIts saved reports and logs are kept. Nothing else is changed.\n\nYes = remove it and install\nNo = keep it and install\nCancel = stop",
+                "PC Care Setup", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (a == DialogResult.Cancel) return false;
+            if (a == DialogResult.No) return true;
+            StopPowerShellEdition();
+            System.Threading.Thread.Sleep(1000);
+            foreach (OldCopy o in old)
+            {
+                foreach (string l in o.Shortcuts) try { File.Delete(l); } catch { }
+                if (!string.IsNullOrEmpty(o.Folder) && Directory.Exists(o.Folder))
+                    foreach (string p in new[] { "*.ps1", "*.ico", "*.lnk", "*.cmd", "*.vbs" })
+                        try { foreach (string file in Directory.GetFiles(o.Folder, p)) try { File.Delete(file); } catch { } } catch { }
+                if (o.RegKey != null) try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + o.RegKey, false); } catch { }
+            }
+            return true;
         }
     }
 }
