@@ -23,7 +23,7 @@ Works on Windows 10 and 11 with the .NET Framework 4.8 that is part of Windows. 
 
 ## Download and install
 
-1. Download `PC-Care.zip` from the [latest release](https://github.com/sajimathai/pc-care/releases/latest).
+1. Download `PC-Care.zip` from the newest release on the [Releases page](https://github.com/sajimathai/pc-care/releases).
 2. Right-click it, choose **Extract All**, then **Extract**.
 3. Double-click **PCCare-Setup.exe** in the extracted folder. If an older PC Care (for example the first PowerShell edition) is found, Setup asks whether to remove it; its saved reports and logs are kept.
 4. Open **PC Care** from the Start menu or the Desktop icon.
