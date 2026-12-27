@@ -14,7 +14,7 @@ A small, free Windows tool that shows what is slowing your computer down and let
 - **System** – Windows version, uptime, last update, pending restart, antivirus, disk health and space, program crashes and freezes, blue screens and forced shut-downs; Repair Windows files (SFC + DISM), Check disk, Reliability history
 - **Uninstall** – list installed programs and Store apps and open their own uninstaller, with a note on what to keep
 - **Network** – internet speed test (only when you press the button)
-- **Report & Tips** – an HTML health report and suggestions
+- **Report & Tips** – an HTML health report and suggestions, including step-by-step help when videos are slow in Chrome (with a warning if Chrome is not using the graphics card)
 - **Settings** – optional automatic clean-up: free memory when it gets full, close apps *you* choose after they are unused, start with Windows (quietly near the clock)
 
 PC Care never closes Windows components or security software, and it changes nothing until you click a button or tick a setting.

@@ -26,8 +26,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("PC Care")]
 [assembly: AssemblyProduct("PC Care")]
 [assembly: AssemblyCopyright("2026")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 
 namespace PCCare
 {
@@ -748,6 +748,7 @@ namespace PCCare
             int chrome = MbOf(procs, "chrome"), edge = MbOf(procs, "msedge");
             if (chrome > 0 && edge > 0) t.Add(new Tip("Medium", "Two browsers are open (Chrome " + chrome + " MB, Edge " + edge + " MB)", "Use one browser. In Edge turn off Settings > System and performance > 'Startup boost' so it does not load by itself."));
             if (chrome > 0) t.Add(new Tip("Tip", "Chrome: turn on Memory Saver", "Chrome menu > Settings > Performance > Memory Saver. Shopping and news sites with many ads use far more memory than plain pages, even with only a few tabs."));
+            ChromeVideoCheck(t);
             int cop = MbOf(procs, "copilotapp");
             if (cop >= 150) t.Add(new Tip("Medium", "Copilot is running in the background (" + cop + " MB)", "If you do not use it, close it on the Running apps tab, switch it off on the Startup apps tab, or uninstall it."));
             try
@@ -770,6 +771,50 @@ namespace PCCare
             t.Add(new Tip("Tip", "Use \"Best performance\" when plugged in", "Settings > System > Power & battery > Power mode."));
             t.Add(new Tip("Tip", "One antivirus only", "Keep just one antivirus (Norton on this PC). Do not add a second antivirus or a \"PC cleaner\" - they slow each other down."));
             return t;
+        }
+
+        // Chrome install path, or null when Chrome is not installed. The per-machine install is checked first;
+        // the per-user key is only a fallback for per-user installs.
+        public static string ChromePath()
+        {
+            foreach (RegistryKey root in new[] { Registry.LocalMachine, Registry.CurrentUser })
+            {
+                try
+                {
+                    using (RegistryKey k = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"))
+                    {
+                        string path = k == null ? null : k.GetValue("") as string;
+                        if (!string.IsNullOrEmpty(path) && File.Exists(path)) return path;
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        // Videos slow in Chrome but fine in Edge: flags Chrome's graphics acceleration being off, then lists the fixes in order
+        static void ChromeVideoCheck(List<Tip> t)
+        {
+            if (ChromePath() == null) return;
+            bool accelOff = false;
+            try
+            {
+                string state = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Google\Chrome\User Data\Local State");
+                if (File.Exists(state))
+                    accelOff = Regex.IsMatch(File.ReadAllText(state), "\"hardware_acceleration_mode\"\\s*:\\s*\\{\\s*\"enabled\"\\s*:\\s*false");
+            }
+            catch { }
+            if (accelOff)
+                t.Add(new Tip("High", "Chrome is not using the graphics card for videos",
+                    "Graphics acceleration is switched off in Chrome, so videos are played by the processor and can stutter. Press 'Chrome graphics setting' on this tab, turn on 'Use graphics acceleration when available', then press Relaunch."));
+            t.Add(new Tip("Tip", "Videos slow in Chrome but fine in Edge? Try these in order",
+                "Test a video after each step.\n" +
+                "1. Graphics acceleration: press 'Chrome graphics setting' on this tab and turn on 'Use graphics acceleration when available', then Relaunch. To check, type chrome://gpu in Chrome's address bar: 'Video Decode' should say 'Hardware accelerated'.\n" +
+                "2. Extensions: press Ctrl + Shift + N to open an Incognito window and play the same video. If it is smooth there, an extension is the cause: type chrome://extensions, turn them all off, then back on one at a time, and remove any you did not add yourself.\n" +
+                "3. Energy saver: type chrome://settings/performance and turn off Energy saver (keep Memory saver on).\n" +
+                "4. Graphics chip: press 'Windows graphics settings' on this tab, find Google Chrome > Options > High performance > Save, then restart Chrome.\n" +
+                "5. Old settings and cache: type chrome://flags and press 'Reset all', then chrome://settings/clearBrowserData > 'Cached images and files' > All time > Clear data. You stay signed in.\n" +
+                "6. Last resort: chrome://settings/reset > 'Restore settings to their original defaults'. Bookmarks and passwords are kept; extensions are turned off."));
         }
 
         // Start-up / display check: forced power-offs (frozen or black screen on start or wake), Fast Startup, old graphics driver
@@ -880,7 +925,7 @@ namespace PCCare
             h.Append(".card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}.cl{color:var(--mut);font-size:13px}.cv{font-size:22px;font-weight:650}.card.good .cv{color:var(--good)}.card.warn .cv{color:var(--warn)}.card.bad .cv{color:var(--bad)}.cs{font-size:12px;color:var(--mut)}");
             h.Append("table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);font-size:14px}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line)}th{color:var(--mut)}");
             h.Append(".tip{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:8px;padding:10px 14px;margin:8px 0}.tip.high{border-left-color:var(--bad)}.tip.medium{border-left-color:var(--warn)}");
-            h.Append(".tip p{margin:4px 0 0;color:var(--mut)}.lvl{font-size:11px;text-transform:uppercase;color:var(--mut);margin-right:8px}.chart{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0}");
+            h.Append(".tip p{margin:4px 0 0;color:var(--mut);white-space:pre-line}.lvl{font-size:11px;text-transform:uppercase;color:var(--mut);margin-right:8px}.chart{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0}");
             h.Append(".ct{font-weight:600}svg{width:100%;height:auto}.grid{stroke:var(--line)}.ax{fill:var(--mut);font-size:11px}</style></head><body><main>");
             h.Append("<h1>PC Care report</h1><div class='sub'>" + E(model) + " &middot; " + E(cpu) + " &middot; " + m.TotalGB.ToString(App.Inv) + " GB memory &middot; " + E(os) + "<br>Snapshot " + now.ToString("dddd d MMMM yyyy, HH:mm", App.Inv) + "</div>");
             h.Append("<div class='score'><div class='big " + sc + "'>" + score + "</div><div><b class='" + sc + "'>" + sw + "</b><br><span class='muted'>Health score out of 100 (memory, internet, restarts, startup apps).</span></div></div><div class='cards'>");
@@ -2744,6 +2789,16 @@ namespace PCCare
             top.Controls.Add(Btn("Open reports folder", delegate { Process.Start("explorer.exe", "\"" + App.ReportDir + "\""); }));
             top.Controls.Add(Btn("Refresh tips", delegate { Busy(LoadTips); }));
             top.Controls.Add(Btn("Power button settings", delegate { Process.Start("control.exe", "/name Microsoft.PowerOptions /page pageGlobalSettings"); }));
+            top.Controls.Add(Btn("Chrome graphics setting", delegate
+            {
+                string chromeExe = Advice.ChromePath();
+                if (chromeExe == null) MessageBox.Show("Google Chrome is not installed on this computer.", "PC Care");
+                // Never start Chrome from an elevated PC Care: the browser would run as administrator, and a per-user
+                // (HKCU) Chrome path can be changed by any program running without admin rights
+                else if (App.IsAdmin) MessageBox.Show("PC Care is running as administrator, so it will not open Chrome for you.\n\nOpen Chrome yourself, type chrome://settings/system in the address bar and press Enter.", "PC Care");
+                else Open(chromeExe, "chrome://settings/system");
+            }));
+            top.Controls.Add(Btn("Windows graphics settings", delegate { Open("ms-settings:display-advancedgraphics"); }));
             Layout3(tRep, txtTips, top);
         }
         void LoadTips()
