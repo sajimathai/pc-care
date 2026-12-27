@@ -773,10 +773,11 @@ namespace PCCare
             return t;
         }
 
-        // Chrome install path (per-machine or per-user install), or null when Chrome is not installed
+        // Chrome install path, or null when Chrome is not installed. The per-machine install is checked first;
+        // the per-user key is only a fallback for per-user installs.
         public static string ChromePath()
         {
-            foreach (RegistryKey root in new[] { Registry.CurrentUser, Registry.LocalMachine })
+            foreach (RegistryKey root in new[] { Registry.LocalMachine, Registry.CurrentUser })
             {
                 try
                 {
@@ -2792,6 +2793,9 @@ namespace PCCare
             {
                 string chromeExe = Advice.ChromePath();
                 if (chromeExe == null) MessageBox.Show("Google Chrome is not installed on this computer.", "PC Care");
+                // Never start Chrome from an elevated PC Care: the browser would run as administrator, and a per-user
+                // (HKCU) Chrome path can be changed by any program running without admin rights
+                else if (App.IsAdmin) MessageBox.Show("PC Care is running as administrator, so it will not open Chrome for you.\n\nOpen Chrome yourself, type chrome://settings/system in the address bar and press Enter.", "PC Care");
                 else Open(chromeExe, "chrome://settings/system");
             }));
             top.Controls.Add(Btn("Windows graphics settings", delegate { Open("ms-settings:display-advancedgraphics"); }));
