@@ -26,8 +26,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("PC Care")]
 [assembly: AssemblyProduct("PC Care")]
 [assembly: AssemblyCopyright("2026")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]
 
 namespace PCCare
 {
@@ -1705,9 +1705,9 @@ namespace PCCare
     class Settings
     {
         public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        public bool AutoFree = true, AutoClose = false, StartWithWindows = true, KeepRunning = true, NetMonitor = true, PerfAlerts = true, FirstRun = true;
+        public bool AutoFree = true, AutoClose = false, StartWithWindows = true, KeepRunning = true, NetMonitor = false, PerfAlerts = true, FirstRun = true;
         public int NetMinMbps = 30;
-        public string EthernetTip = "Cable connection is slow. Unplug both Netgear powerline adapters for 30 seconds, then plug them back in.";
+        public string EthernetTip = "Cable connection is slow. Unplug your router for 30 seconds, then plug it back in.";
         public int RamThreshold = 85, IdleMinutes = 30;
         public List<string> AutoCloseApps = new List<string>();
         static string FilePath { get { return Path.Combine(App.DataDir, "settings.ini"); } }
@@ -2666,7 +2666,7 @@ namespace PCCare
             lvMon = NewList("When", 150, "Connection", 170, "Down Mbps", 90, "Router ms", 80, "Google ms", 85, "Look-up ms", 85, "Result", 330);
             TableLayoutPanel top = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding((int)(4 * S)) };
             top.Controls.Add(new Label { AutoSize = true, MaximumSize = new Size((int)(900 * S), 0), Text = "Every 30 minutes PC Care quietly tests your internet: download speed (25 MB), the router, Google (8.8.8.8) and website name look-up, and notes whether you are on a cable (Ethernet) or Wi-Fi. It warns you near the clock when the internet is slow. It only reads and tests - it never changes your network settings." });
-            chkMon = new CheckBox { Text = "Monitor my internet every 30 minutes and warn me when it is slow", Checked = set.NetMonitor, AutoSize = true, Margin = new Padding(0, (int)(8 * S), 0, 0) };
+            chkMon = new CheckBox { Text = "Monitor my internet every 30 minutes and warn me when it is slow (uses about 1.2 GB of data a day)", Checked = set.NetMonitor, AutoSize = true, Margin = new Padding(0, (int)(8 * S), 0, 0) };
             chkMon.CheckedChanged += delegate { if (set.NetMonitor != chkMon.Checked) { set.NetMonitor = chkMon.Checked; if (chkMonSet != null) chkMonSet.Checked = chkMon.Checked; try { set.Save(); } catch { } LoadMon(); } };
             top.Controls.Add(chkMon);
             lblMonLast = new Label { AutoSize = true, Font = big, Margin = new Padding(0, (int)(8 * S), 0, (int)(10 * S)) };

@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("PC Care")]
 [assembly: AssemblyProduct("PC Care")]
 [assembly: AssemblyCopyright("2026")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]
 
 namespace PCCare
 {
