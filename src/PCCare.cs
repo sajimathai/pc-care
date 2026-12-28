@@ -26,14 +26,15 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("PC Care")]
 [assembly: AssemblyProduct("PC Care")]
 [assembly: AssemblyCopyright("2026")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]
 
 namespace PCCare
 {
     static class App
     {
         public static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+        public static readonly string Version = new Version(Application.ProductVersion).ToString(3);   // from AssemblyFileVersion, such as 1.2.2
         public static string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PC Care");
         public static string ReportDir = Path.Combine(DataDir, "reports");
         public static string HistoryCsv = Path.Combine(DataDir, "history.csv");
@@ -927,7 +928,7 @@ namespace PCCare
             h.Append(".tip{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:8px;padding:10px 14px;margin:8px 0}.tip.high{border-left-color:var(--bad)}.tip.medium{border-left-color:var(--warn)}");
             h.Append(".tip p{margin:4px 0 0;color:var(--mut);white-space:pre-line}.lvl{font-size:11px;text-transform:uppercase;color:var(--mut);margin-right:8px}.chart{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0}");
             h.Append(".ct{font-weight:600}svg{width:100%;height:auto}.grid{stroke:var(--line)}.ax{fill:var(--mut);font-size:11px}</style></head><body><main>");
-            h.Append("<h1>PC Care report</h1><div class='sub'>" + E(model) + " &middot; " + E(cpu) + " &middot; " + m.TotalGB.ToString(App.Inv) + " GB memory &middot; " + E(os) + "<br>Snapshot " + now.ToString("dddd d MMMM yyyy, HH:mm", App.Inv) + "</div>");
+            h.Append("<h1>PC Care report</h1><div class='sub'>" + E(model) + " &middot; " + E(cpu) + " &middot; " + m.TotalGB.ToString(App.Inv) + " GB memory &middot; " + E(os) + "<br>Snapshot " + now.ToString("dddd d MMMM yyyy, HH:mm", App.Inv) + " &middot; PC Care " + App.Version + "</div>");
             h.Append("<div class='score'><div class='big " + sc + "'>" + score + "</div><div><b class='" + sc + "'>" + sw + "</b><br><span class='muted'>Health score out of 100 (memory, internet, restarts, startup apps).</span></div></div><div class='cards'>");
             h.Append(Card("Memory in use", m.Pct + "%", m.UsedGB.ToString(App.Inv) + " of " + m.TotalGB.ToString(App.Inv) + " GB", m.Pct >= 85 ? "bad" : m.Pct >= 70 ? "warn" : "good"));
             h.Append(Card("Processor", live.Cpu + "%", "now", "")); h.Append(Card("Graphics", live.Gpu + "%", "now", ""));
@@ -1705,9 +1706,9 @@ namespace PCCare
     class Settings
     {
         public const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        public bool AutoFree = true, AutoClose = false, StartWithWindows = true, KeepRunning = true, NetMonitor = true, PerfAlerts = true, FirstRun = true;
+        public bool AutoFree = true, AutoClose = false, StartWithWindows = true, KeepRunning = true, NetMonitor = false, PerfAlerts = true, FirstRun = true;
         public int NetMinMbps = 30;
-        public string EthernetTip = "Cable connection is slow. Unplug both Netgear powerline adapters for 30 seconds, then plug them back in.";
+        public string EthernetTip = "Cable connection is slow. Unplug your router for 30 seconds, then plug it back in.";
         public int RamThreshold = 85, IdleMinutes = 30;
         public List<string> AutoCloseApps = new List<string>();
         static string FilePath { get { return Path.Combine(App.DataDir, "settings.ini"); } }
@@ -1900,6 +1901,7 @@ namespace PCCare
                     m.Button = b; menu.Add(m); nav.Controls.Add(b);
                 }
             }
+            nav.Controls.Add(new Label { Text = "Version " + App.Version, AutoSize = true, ForeColor = Grey, Margin = new Padding((int)(6 * S), (int)(14 * S), 0, (int)(6 * S)) });
             Panel head = new Panel { Dock = DockStyle.Top, Height = (int)(58 * S), BackColor = Color.White };
             lblGroup = new Label { AutoSize = true, Location = new Point((int)(16 * S), (int)(6 * S)), ForeColor = Grey, Font = groupFont };
             lblPage = new Label { AutoSize = true, UseMnemonic = false, Location = new Point((int)(14 * S), (int)(24 * S)), Font = new Font("Segoe UI", 15f, FontStyle.Bold) };
@@ -2666,7 +2668,7 @@ namespace PCCare
             lvMon = NewList("When", 150, "Connection", 170, "Down Mbps", 90, "Router ms", 80, "Google ms", 85, "Look-up ms", 85, "Result", 330);
             TableLayoutPanel top = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding((int)(4 * S)) };
             top.Controls.Add(new Label { AutoSize = true, MaximumSize = new Size((int)(900 * S), 0), Text = "Every 30 minutes PC Care quietly tests your internet: download speed (25 MB), the router, Google (8.8.8.8) and website name look-up, and notes whether you are on a cable (Ethernet) or Wi-Fi. It warns you near the clock when the internet is slow. It only reads and tests - it never changes your network settings." });
-            chkMon = new CheckBox { Text = "Monitor my internet every 30 minutes and warn me when it is slow", Checked = set.NetMonitor, AutoSize = true, Margin = new Padding(0, (int)(8 * S), 0, 0) };
+            chkMon = new CheckBox { Text = "Monitor my internet every 30 minutes and warn me when it is slow (uses about 1.2 GB of data a day)", Checked = set.NetMonitor, AutoSize = true, Margin = new Padding(0, (int)(8 * S), 0, 0) };
             chkMon.CheckedChanged += delegate { if (set.NetMonitor != chkMon.Checked) { set.NetMonitor = chkMon.Checked; if (chkMonSet != null) chkMonSet.Checked = chkMon.Checked; try { set.Save(); } catch { } LoadMon(); } };
             top.Controls.Add(chkMon);
             lblMonLast = new Label { AutoSize = true, Font = big, Margin = new Padding(0, (int)(8 * S), 0, (int)(10 * S)) };

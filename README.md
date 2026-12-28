@@ -17,7 +17,7 @@ A small, free Windows tool that shows what is slowing your computer down and let
 - **Report & Tips** – an HTML health report and suggestions, including step-by-step help when videos are slow in Chrome (with a warning if Chrome is not using the graphics card)
 - **Settings** – optional automatic clean-up: free memory when it gets full, close apps *you* choose after they are unused, start with Windows (quietly near the clock)
 
-PC Care never closes Windows components or security software, and it changes nothing until you click a button or tick a setting.
+PC Care never closes Windows components or security software, and it changes no other program until you click a button or tick a setting. It starts with Windows and frees memory when it gets full; you can switch both off in Settings.
 
 Works on Windows 10 and 11 with the .NET Framework 4.8 that is part of Windows. No administrator rights are needed.
 
@@ -46,7 +46,7 @@ This program will not transfer any information to other networked systems unless
 
 - Everything PC Care measures stays on your computer, in `%LOCALAPPDATA%\PC Care`.
 - The **Network** speed test runs only when you press **Run speed test**. It downloads test data from `speed.cloudflare.com` and `ash-speed.hetzner.com`, uploads blank test data to `speed.cloudflare.com`, and opens `google.com`, `youtube.com` and `wikipedia.org` to time how quickly they answer. No personal information is sent.
-- The **Internet monitor** (on by default, can be switched off on its page or in Settings) downloads 25 MB of test data from `speed.cloudflare.com` every 30 minutes (about 1.2 GB a day), pings your router and `8.8.8.8`, and looks up three website names. Results stay in `internet-monitor.csv` on your computer.
+- The **Internet monitor** (off until you switch it on, on its page or in Settings) downloads 25 MB of test data from `speed.cloudflare.com` every 30 minutes (about 1.2 GB a day), pings your router and `8.8.8.8`, and looks up three website names. Results stay in `internet-monitor.csv` on your computer.
 - No accounts, adverts, analytics or tracking.
 
 ## Code signing policy
