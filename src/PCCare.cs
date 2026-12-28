@@ -34,6 +34,7 @@ namespace PCCare
     static class App
     {
         public static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+        public static readonly string Version = new Version(Application.ProductVersion).ToString(3);   // from AssemblyFileVersion, such as 1.2.2
         public static string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PC Care");
         public static string ReportDir = Path.Combine(DataDir, "reports");
         public static string HistoryCsv = Path.Combine(DataDir, "history.csv");
@@ -927,7 +928,7 @@ namespace PCCare
             h.Append(".tip{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:8px;padding:10px 14px;margin:8px 0}.tip.high{border-left-color:var(--bad)}.tip.medium{border-left-color:var(--warn)}");
             h.Append(".tip p{margin:4px 0 0;color:var(--mut);white-space:pre-line}.lvl{font-size:11px;text-transform:uppercase;color:var(--mut);margin-right:8px}.chart{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0}");
             h.Append(".ct{font-weight:600}svg{width:100%;height:auto}.grid{stroke:var(--line)}.ax{fill:var(--mut);font-size:11px}</style></head><body><main>");
-            h.Append("<h1>PC Care report</h1><div class='sub'>" + E(model) + " &middot; " + E(cpu) + " &middot; " + m.TotalGB.ToString(App.Inv) + " GB memory &middot; " + E(os) + "<br>Snapshot " + now.ToString("dddd d MMMM yyyy, HH:mm", App.Inv) + "</div>");
+            h.Append("<h1>PC Care report</h1><div class='sub'>" + E(model) + " &middot; " + E(cpu) + " &middot; " + m.TotalGB.ToString(App.Inv) + " GB memory &middot; " + E(os) + "<br>Snapshot " + now.ToString("dddd d MMMM yyyy, HH:mm", App.Inv) + " &middot; PC Care " + App.Version + "</div>");
             h.Append("<div class='score'><div class='big " + sc + "'>" + score + "</div><div><b class='" + sc + "'>" + sw + "</b><br><span class='muted'>Health score out of 100 (memory, internet, restarts, startup apps).</span></div></div><div class='cards'>");
             h.Append(Card("Memory in use", m.Pct + "%", m.UsedGB.ToString(App.Inv) + " of " + m.TotalGB.ToString(App.Inv) + " GB", m.Pct >= 85 ? "bad" : m.Pct >= 70 ? "warn" : "good"));
             h.Append(Card("Processor", live.Cpu + "%", "now", "")); h.Append(Card("Graphics", live.Gpu + "%", "now", ""));
@@ -1900,6 +1901,7 @@ namespace PCCare
                     m.Button = b; menu.Add(m); nav.Controls.Add(b);
                 }
             }
+            nav.Controls.Add(new Label { Text = "Version " + App.Version, AutoSize = true, ForeColor = Grey, Margin = new Padding((int)(6 * S), (int)(14 * S), 0, (int)(6 * S)) });
             Panel head = new Panel { Dock = DockStyle.Top, Height = (int)(58 * S), BackColor = Color.White };
             lblGroup = new Label { AutoSize = true, Location = new Point((int)(16 * S), (int)(6 * S)), ForeColor = Grey, Font = groupFont };
             lblPage = new Label { AutoSize = true, UseMnemonic = false, Location = new Point((int)(14 * S), (int)(24 * S)), Font = new Font("Segoe UI", 15f, FontStyle.Bold) };
